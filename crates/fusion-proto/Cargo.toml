@@ -1,0 +1,10 @@
+[package]
+name = "fusion-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "FusionDesk shared protocol: IPC frame header, SHM image header, feature ids, theme tokens"
+
+[dependencies]
+serde = { workspace = true }

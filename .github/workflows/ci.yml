@@ -1,0 +1,35 @@
+name: ci
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: cargo test
+        run: cargo test --workspace
+      - name: cargo build (release)
+        run: cargo build --workspace --release
+      - name: smoke test core RPC
+        shell: bash
+        run: |
+          BIN=target/release/fusion-core
+          [ -f "$BIN.exe" ] && BIN="$BIN.exe"
+          "$BIN" &
+          PID=$!
+          sleep 2
+          curl -sf http://127.0.0.1:60828/health
+          echo
+          curl -sf http://127.0.0.1:60828/feature/list | head -c 400
+          echo
+          kill $PID || true

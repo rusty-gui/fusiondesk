@@ -1,0 +1,12 @@
+[package]
+name = "fusion-theme"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "FusionDesk .fskin theme engine: token parsing, validation, default merge, CSS generation"
+
+[dependencies]
+fusion-proto = { path = "../fusion-proto" }
+serde = { workspace = true }
+serde_json = { workspace = true }
