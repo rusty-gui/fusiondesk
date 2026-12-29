@@ -103,7 +103,7 @@ fn run_ui() {
     {
         let theme = fusion_theme::default_dark();
         if let Err(e) = fusion_ui::webview::run_window("FusionDesk", html, mode, &theme, |msg| {
-            handle_ui_ipc(msg);
+            handle_ui_ipc(&msg);
         }) {
             eprintln!("fusion-ui: {e}");
             std::process::exit(1);
