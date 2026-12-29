@@ -143,6 +143,14 @@ pub enum ColorSpace {
 /// Header at the start of every shared-memory image slot. Pixel bytes follow
 /// immediately after this header. `ref_count` is manipulated atomically by
 /// producer/consumer processes; the slot is destroyed when it reaches zero.
+///
+/// `sequence` is a seqlock-style frame counter: the writer bumps it to an odd
+/// value before touching pixels and back to even when the frame is complete,
+/// so a reader that observes an odd value (or a changed value across its
+/// copy) knows the frame was torn and must retry. `lease_expiry_unix_ms` is
+/// the wall-clock deadline of the current consumer lease; once it passes
+/// without renewal the slot may be reclaimed even if a consumer crashed
+/// without decrementing `ref_count`. 0 = no lease.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[repr(C)]
 pub struct ShmImageHeader {
@@ -154,6 +162,10 @@ pub struct ShmImageHeader {
     pub dpi_scale_y: f32,
     pub ref_count: u32,
     pub color_space: u32,
+    /// Seqlock frame counter: odd = write in progress, even = stable frame.
+    pub sequence: u64,
+    /// Unix epoch milliseconds after which the current lease expires; 0 = none.
+    pub lease_expiry_unix_ms: u64,
 }
 
 impl ShmImageHeader {
@@ -167,6 +179,8 @@ impl ShmImageHeader {
             dpi_scale_y: 1.0,
             ref_count: 1,
             color_space: ColorSpace::Srgb as u32,
+            sequence: 0,
+            lease_expiry_unix_ms: 0,
         }
     }
 
@@ -348,6 +362,20 @@ mod tests {
         let h = ShmImageHeader::new(3840, 2160, PixelFormat::Bgra8);
         assert_eq!(h.stride, 3840 * 4);
         assert_eq!(h.slot_len(), std::mem::size_of::<ShmImageHeader>() + 3840 * 4 * 2160);
+    }
+
+    #[test]
+    fn shm_header_defaults_sequence_and_lease() {
+        let h = ShmImageHeader::new(64, 64, PixelFormat::Rgba8);
+        // Even sequence = stable (no write in progress); 0 lease = none held.
+        assert_eq!(h.sequence, 0);
+        assert_eq!(h.lease_expiry_unix_ms, 0);
+        assert_eq!(h.ref_count, 1);
+        // repr(C) layout: 8 x 4-byte fields + 2 x u64, 8-byte aligned, no padding.
+        assert_eq!(std::mem::size_of::<ShmImageHeader>(), 48);
+        assert_eq!(std::mem::align_of::<ShmImageHeader>(), 8);
+        assert_eq!(std::mem::offset_of!(ShmImageHeader, sequence), 32);
+        assert_eq!(std::mem::offset_of!(ShmImageHeader, lease_expiry_unix_ms), 40);
     }
 
     #[test]

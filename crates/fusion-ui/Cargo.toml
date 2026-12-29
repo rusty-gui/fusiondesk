@@ -1,0 +1,18 @@
+[package]
+name = "fusion-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "FusionDesk WebView UI shell: lifecycle state machine (strict/balanced/warm), no-reload theme injection JS, optional wry host"
+
+[features]
+default = []
+# Real WebView host. Off by default so the pure-logic crate (and CI without
+# webkit2gtk / WebView2) builds with zero GUI dependencies.
+webview = ["dep:wry"]
+
+[dependencies]
+fusion-proto = { path = "../fusion-proto" }
+fusion-theme = { path = "../fusion-theme" }
+wry = { version = "0.58", optional = true }

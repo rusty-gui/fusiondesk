@@ -9,8 +9,9 @@ description = "FusionDesk resident micro-kernel: feature manager, hotkeys/tray s
 [dependencies]
 fusion-proto = { path = "../fusion-proto" }
 fusion-theme = { path = "../fusion-theme" }
+fusion-capture = { path = "../fusion-capture" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_LibraryLoader", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_UI_Input_KeyboardAndMouse", "Win32_Graphics_Gdi"] }

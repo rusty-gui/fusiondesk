@@ -1,0 +1,497 @@
+//! WebView UI shell logic for FusionDesk.
+//!
+//! Two pieces, deliberately split so the logic is testable without a GUI:
+//!
+//! * [`UiLifecycle`] — a pure state machine deciding when the WebView is
+//!   created, hidden-but-retained, or destroyed, trading memory against
+//!   reopen latency. The clock is injected (`now_ms` parameters), never read
+//!   directly.
+//! * [`apply_theme_js`] — generates the JS that swaps theme CSS in a live
+//!   page via two `<style>` nodes, so a skin switch never reloads the page
+//!   (no white flash, no lost scroll/form state).
+//!
+//! The actual wry host lives behind the optional `webview` feature
+//! (`fusion_ui::webview`), so default builds depend on no GUI toolkit.
+
+use fusion_proto::ThemeTokens;
+
+/// How long `Balanced` mode keeps a hidden WebView alive after close,
+/// hoping the user reopens it. Long enough to cover "closed by accident /
+/// quick re-check", short enough that the WebView's memory is not held
+/// hostage all day.
+pub const BALANCED_RETENTION_MS: u64 = 45_000;
+
+/// Memory-vs-latency policy for the UI WebView. User-facing setting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UiMode {
+    /// Destroy the WebView the moment the window closes. Lowest idle
+    /// memory; every open pays full WebView startup.
+    Strict,
+    /// Hide on close, destroy after [`BALANCED_RETENTION_MS`] if not
+    /// reopened. Reopens inside the window are instant.
+    #[default]
+    Balanced,
+    /// Keep the WebView resident forever once created. Instant reopen,
+    /// permanently holds WebView memory.
+    Warm,
+}
+
+impl UiMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            UiMode::Strict => "strict",
+            UiMode::Balanced => "balanced",
+            UiMode::Warm => "warm",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s {
+            "strict" => Some(UiMode::Strict),
+            "balanced" => Some(UiMode::Balanced),
+            "warm" => Some(UiMode::Warm),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiState {
+    /// No WebView exists.
+    Destroyed,
+    Visible,
+    /// Window closed but the WebView is retained (Balanced grace period or
+    /// Warm residency).
+    HiddenRetained,
+}
+
+/// What the host must do after a lifecycle call. The state machine decides,
+/// the host executes: create/show/hide/destroy the real window + WebView.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiAction {
+    None,
+    CreateWebView,
+    ShowExisting,
+    HideWebView,
+    DestroyWebView,
+}
+
+/// Pure lifecycle state machine. All times are monotonic milliseconds from
+/// an injected clock (any epoch; only differences matter).
+#[derive(Debug, Clone)]
+pub struct UiLifecycle {
+    mode: UiMode,
+    state: UiState,
+    hidden_since_ms: Option<u64>,
+    created_count: u64,
+    destroyed_count: u64,
+}
+
+impl UiLifecycle {
+    pub fn new(mode: UiMode) -> Self {
+        Self {
+            mode,
+            state: UiState::Destroyed,
+            hidden_since_ms: None,
+            created_count: 0,
+            destroyed_count: 0,
+        }
+    }
+
+    pub fn mode(&self) -> UiMode {
+        self.mode
+    }
+
+    pub fn state(&self) -> UiState {
+        self.state
+    }
+
+    /// A WebView exists (visible or retained).
+    pub fn is_alive(&self) -> bool {
+        self.state != UiState::Destroyed
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.state == UiState::Visible
+    }
+
+    pub fn created_count(&self) -> u64 {
+        self.created_count
+    }
+
+    pub fn destroyed_count(&self) -> u64 {
+        self.destroyed_count
+    }
+
+    /// When a retained WebView will be destroyed if not reopened
+    /// (Balanced + hidden only).
+    pub fn retention_deadline_ms(&self) -> Option<u64> {
+        match (self.mode, self.state, self.hidden_since_ms) {
+            (UiMode::Balanced, UiState::HiddenRetained, Some(since)) => {
+                Some(since.saturating_add(BALANCED_RETENTION_MS))
+            }
+            _ => None,
+        }
+    }
+
+    /// User asked to open the UI.
+    pub fn on_open(&mut self, _now_ms: u64) -> UiAction {
+        match self.state {
+            UiState::Destroyed => {
+                self.state = UiState::Visible;
+                self.hidden_since_ms = None;
+                self.created_count += 1;
+                UiAction::CreateWebView
+            }
+            UiState::HiddenRetained => {
+                self.state = UiState::Visible;
+                self.hidden_since_ms = None;
+                UiAction::ShowExisting
+            }
+            UiState::Visible => UiAction::None, // already open; idempotent
+        }
+    }
+
+    /// User closed the window.
+    pub fn on_close(&mut self, now_ms: u64) -> UiAction {
+        if self.state != UiState::Visible {
+            return UiAction::None;
+        }
+        match self.mode {
+            UiMode::Strict => {
+                self.state = UiState::Destroyed;
+                self.hidden_since_ms = None;
+                self.destroyed_count += 1;
+                UiAction::DestroyWebView
+            }
+            UiMode::Balanced | UiMode::Warm => {
+                self.state = UiState::HiddenRetained;
+                self.hidden_since_ms = Some(now_ms);
+                UiAction::HideWebView
+            }
+        }
+    }
+
+    /// Periodic check (host timer): destroy a Balanced WebView whose
+    /// retention window has elapsed.
+    pub fn tick(&mut self, now_ms: u64) -> UiAction {
+        if let Some(deadline) = self.retention_deadline_ms() {
+            if now_ms >= deadline {
+                self.state = UiState::Destroyed;
+                self.hidden_since_ms = None;
+                self.destroyed_count += 1;
+                return UiAction::DestroyWebView;
+            }
+        }
+        UiAction::None
+    }
+
+    /// Switch policy at runtime. Switching to Strict destroys a retained
+    /// WebView immediately; Warm->Balanced while hidden starts the
+    /// retention clock now; Balanced->Warm cancels it.
+    pub fn set_mode(&mut self, mode: UiMode, now_ms: u64) -> UiAction {
+        self.mode = mode;
+        if self.state == UiState::HiddenRetained {
+            match mode {
+                UiMode::Strict => {
+                    self.state = UiState::Destroyed;
+                    self.hidden_since_ms = None;
+                    self.destroyed_count += 1;
+                    return UiAction::DestroyWebView;
+                }
+                UiMode::Balanced => self.hidden_since_ms = Some(now_ms),
+                UiMode::Warm => {}
+            }
+        }
+        UiAction::None
+    }
+}
+
+/// Escape a string as a double-quoted JS string literal. `<` is escaped so
+/// the result is also safe if it ever lands inside an inline `<script>`.
+fn js_string_literal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '<' => out.push_str("\\u003c"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// JS that applies a theme to the live page without reloading it.
+///
+/// Two dedicated `<style>` nodes are upserted: `#fusion-theme-vars` (the
+/// generated CSS custom properties) first and `#fusion-theme-custom` (the
+/// skin's custom CSS) second, so custom rules win on equal specificity.
+/// Re-applying replaces `textContent` in place — node order and page state
+/// are preserved, and passing empty `custom_css` clears previous custom
+/// rules. `custom_css` must already be sanitized
+/// (`fusion_theme::sanitize_custom_css`); use [`apply_theme_tokens_js`] to
+/// get both steps done for you.
+pub fn apply_theme_js(css_vars: &str, custom_css: &str) -> String {
+    format!(
+        "(function(){{function upsert(id,css){{var el=document.getElementById(id);\
+         if(!el){{el=document.createElement('style');el.id=id;\
+         document.head.appendChild(el);}}el.textContent=css;}}\
+         upsert('fusion-theme-vars',{});\
+         upsert('fusion-theme-custom',{});}})();",
+        js_string_literal(css_vars),
+        js_string_literal(custom_css),
+    )
+}
+
+/// Convenience: tokens -> CSS vars, raw custom CSS -> sanitized, then
+/// [`apply_theme_js`].
+pub fn apply_theme_tokens_js(tokens: &ThemeTokens, custom_css: &str) -> String {
+    apply_theme_js(
+        &fusion_theme::tokens_to_css_vars(tokens),
+        &fusion_theme::sanitize_custom_css(custom_css),
+    )
+}
+
+/// Real WebView host (wry). Only compiled with the `webview` feature; the
+/// window itself is created by the caller (tao/winit), which hands the
+/// built `wry::WebView` to [`webview::ManagedWebView::attach`].
+#[cfg(feature = "webview")]
+pub mod webview {
+    use super::{apply_theme_js, apply_theme_tokens_js, UiAction, UiLifecycle, UiMode};
+    use fusion_proto::ThemeTokens;
+
+    /// A live wry WebView plus the theme-injection entry points.
+    pub struct WebViewHost {
+        webview: wry::WebView,
+    }
+
+    impl WebViewHost {
+        pub fn new(webview: wry::WebView) -> Self {
+            Self { webview }
+        }
+
+        pub fn webview(&self) -> &wry::WebView {
+            &self.webview
+        }
+
+        pub fn evaluate(&self, js: &str) -> Result<(), wry::Error> {
+            self.webview.evaluate_script(js)
+        }
+
+        /// Swap the theme in the live page (no reload).
+        pub fn apply_theme(&self, css_vars: &str, custom_css: &str) -> Result<(), wry::Error> {
+            self.evaluate(&apply_theme_js(css_vars, custom_css))
+        }
+
+        pub fn apply_theme_tokens(
+            &self,
+            tokens: &ThemeTokens,
+            custom_css: &str,
+        ) -> Result<(), wry::Error> {
+            self.evaluate(&apply_theme_tokens_js(tokens, custom_css))
+        }
+    }
+
+    /// Lifecycle state machine wired to an optional live host: `DestroyWebView`
+    /// actions drop the host, everything else is forwarded for the caller to
+    /// execute on its window. On `CreateWebView` the caller builds the
+    /// WebView and calls [`ManagedWebView::attach`].
+    pub struct ManagedWebView {
+        lifecycle: UiLifecycle,
+        host: Option<WebViewHost>,
+    }
+
+    impl ManagedWebView {
+        pub fn new(mode: UiMode) -> Self {
+            Self { lifecycle: UiLifecycle::new(mode), host: None }
+        }
+
+        pub fn lifecycle(&self) -> &UiLifecycle {
+            &self.lifecycle
+        }
+
+        pub fn host(&self) -> Option<&WebViewHost> {
+            self.host.as_ref()
+        }
+
+        pub fn attach(&mut self, host: WebViewHost) {
+            self.host = Some(host);
+        }
+
+        pub fn on_open(&mut self, now_ms: u64) -> UiAction {
+            self.lifecycle.on_open(now_ms)
+        }
+
+        pub fn on_close(&mut self, now_ms: u64) -> UiAction {
+            let action = self.lifecycle.on_close(now_ms);
+            if action == UiAction::DestroyWebView {
+                self.host = None;
+            }
+            action
+        }
+
+        pub fn tick(&mut self, now_ms: u64) -> UiAction {
+            let action = self.lifecycle.tick(now_ms);
+            if action == UiAction::DestroyWebView {
+                self.host = None;
+            }
+            action
+        }
+
+        pub fn set_mode(&mut self, mode: UiMode, now_ms: u64) -> UiAction {
+            let action = self.lifecycle.set_mode(mode, now_ms);
+            if action == UiAction::DestroyWebView {
+                self.host = None;
+            }
+            action
+        }
+
+        /// Apply a theme if a WebView currently exists; `Ok(false)` when
+        /// destroyed (caller re-applies on next create).
+        pub fn apply_theme_tokens(
+            &self,
+            tokens: &ThemeTokens,
+            custom_css: &str,
+        ) -> Result<bool, wry::Error> {
+            match &self.host {
+                Some(host) => host.apply_theme_tokens(tokens, custom_css).map(|()| true),
+                None => Ok(false),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strict_destroys_on_close() {
+        let mut ui = UiLifecycle::new(UiMode::Strict);
+        assert_eq!(ui.on_open(0), UiAction::CreateWebView);
+        assert!(ui.is_visible());
+        assert_eq!(ui.on_close(1_000), UiAction::DestroyWebView);
+        assert_eq!(ui.state(), UiState::Destroyed);
+        assert!(!ui.is_alive());
+        // Reopen pays full creation again.
+        assert_eq!(ui.on_open(2_000), UiAction::CreateWebView);
+        assert_eq!(ui.created_count(), 2);
+        assert_eq!(ui.destroyed_count(), 1);
+    }
+
+    #[test]
+    fn balanced_retains_45s_then_destroys() {
+        let mut ui = UiLifecycle::new(UiMode::Balanced);
+        assert_eq!(ui.on_open(0), UiAction::CreateWebView);
+        assert_eq!(ui.on_close(10_000), UiAction::HideWebView);
+        assert_eq!(ui.state(), UiState::HiddenRetained);
+        assert_eq!(ui.retention_deadline_ms(), Some(10_000 + BALANCED_RETENTION_MS));
+        // Inside the window: tick does nothing, reopen reuses the WebView.
+        assert_eq!(ui.tick(10_000 + BALANCED_RETENTION_MS - 1), UiAction::None);
+        assert_eq!(ui.on_open(20_000), UiAction::ShowExisting);
+        assert_eq!(ui.created_count(), 1);
+        // Close again and let the full window elapse.
+        assert_eq!(ui.on_close(30_000), UiAction::HideWebView);
+        assert_eq!(ui.tick(30_000 + BALANCED_RETENTION_MS), UiAction::DestroyWebView);
+        assert_eq!(ui.state(), UiState::Destroyed);
+        assert_eq!(ui.tick(999_999), UiAction::None); // no double-destroy
+    }
+
+    #[test]
+    fn warm_never_auto_destroys() {
+        let mut ui = UiLifecycle::new(UiMode::Warm);
+        assert_eq!(ui.on_open(0), UiAction::CreateWebView);
+        assert_eq!(ui.on_close(1_000), UiAction::HideWebView);
+        assert_eq!(ui.retention_deadline_ms(), None);
+        assert_eq!(ui.tick(u64::MAX / 2), UiAction::None);
+        assert!(ui.is_alive());
+        assert_eq!(ui.on_open(2_000), UiAction::ShowExisting);
+        assert_eq!(ui.created_count(), 1);
+        assert_eq!(ui.destroyed_count(), 0);
+    }
+
+    #[test]
+    fn open_close_are_idempotent() {
+        let mut ui = UiLifecycle::new(UiMode::Balanced);
+        assert_eq!(ui.on_close(0), UiAction::None); // never opened
+        assert_eq!(ui.on_open(0), UiAction::CreateWebView);
+        assert_eq!(ui.on_open(100), UiAction::None); // already visible
+        assert_eq!(ui.on_close(200), UiAction::HideWebView);
+        assert_eq!(ui.on_close(300), UiAction::None); // already hidden
+        assert_eq!(ui.created_count(), 1);
+    }
+
+    #[test]
+    fn set_mode_transitions() {
+        let mut ui = UiLifecycle::new(UiMode::Warm);
+        ui.on_open(0);
+        ui.on_close(1_000);
+        // Warm -> Balanced while hidden starts the 45s clock at switch time.
+        assert_eq!(ui.set_mode(UiMode::Balanced, 5_000), UiAction::None);
+        assert_eq!(ui.retention_deadline_ms(), Some(5_000 + BALANCED_RETENTION_MS));
+        // Balanced -> Warm cancels the clock.
+        assert_eq!(ui.set_mode(UiMode::Warm, 6_000), UiAction::None);
+        assert_eq!(ui.retention_deadline_ms(), None);
+        assert_eq!(ui.tick(1_000_000), UiAction::None);
+        // -> Strict destroys the retained WebView immediately.
+        assert_eq!(ui.set_mode(UiMode::Strict, 7_000), UiAction::DestroyWebView);
+        assert_eq!(ui.state(), UiState::Destroyed);
+    }
+
+    #[test]
+    fn mode_str_round_trip() {
+        for mode in [UiMode::Strict, UiMode::Balanced, UiMode::Warm] {
+            assert_eq!(UiMode::from_str(mode.as_str()), Some(mode));
+        }
+        assert_eq!(UiMode::from_str("hot"), None);
+        assert_eq!(UiMode::default(), UiMode::Balanced);
+    }
+
+    #[test]
+    fn theme_js_upserts_two_style_nodes_vars_first() {
+        let js = apply_theme_js(":root{--color-accent:#3B82F6;}", ".x{color:red}");
+        let vars_at = js.find("fusion-theme-vars").unwrap();
+        let custom_at = js.find("fusion-theme-custom").unwrap();
+        assert!(vars_at < custom_at, "custom CSS must come after vars: {js}");
+        assert!(js.contains("document.createElement('style')"));
+        assert!(js.contains("el.textContent=css"));
+        assert!(js.contains("--color-accent:#3B82F6"));
+        assert!(js.contains(".x{color:red}"));
+        // Empty custom CSS still upserts (clears previous custom rules).
+        let js = apply_theme_js(":root{}", "");
+        assert!(js.contains("upsert('fusion-theme-custom',\"\")"));
+    }
+
+    #[test]
+    fn theme_js_escapes_dangerous_css() {
+        let evil = ".a{content:\"</script><script>alert(1)</script>\"}\n.b{background:url(\\x)}";
+        let js = apply_theme_js(":root{}", evil);
+        assert!(!js.contains("</script>"), "{js}");
+        assert!(js.contains("\\u003c/script>"));
+        assert!(js.contains("\\\"")); // quotes escaped
+        assert!(js.contains("\\n")); // newline escaped, single-line JS
+        assert!(!js.contains('\n'));
+    }
+
+    #[test]
+    fn theme_tokens_js_generates_vars_and_sanitizes_custom() {
+        let tokens = fusion_theme::default_dark();
+        let js = apply_theme_tokens_js(
+            &tokens,
+            ".ok{color:blue}\n@import url(http://evil.example/x.css);",
+        );
+        assert!(js.contains("--color-accent: #3B82F6;"));
+        assert!(js.contains("--color-text-primary: #F4F4F5;"));
+        assert!(js.contains(".ok{color:blue}"));
+        assert!(!js.contains("evil.example"));
+    }
+}

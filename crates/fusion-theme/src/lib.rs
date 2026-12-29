@@ -197,6 +197,107 @@ pub fn contrast_ratio(a: &str, b: &str) -> Option<f32> {
     Some((hi + 0.05) / (lo + 0.05))
 }
 
+/// Pre-converted render values for the native capture overlay.
+///
+/// `ThemeTokens` stores colors as hex strings (the skin file format); parsing
+/// them on every frame would waste the overlay's frame budget, so the overlay
+/// converts once into `[f32; 4]` RGBA + plain numbers and only reconverts when
+/// the theme actually changes. `version` increases on every [`Self::update`]
+/// so renderers can cheaply detect "theme changed since I last drew", and
+/// `needs_redraw` is the one-shot flag they clear with [`Self::mark_clean`]
+/// after repainting.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThemeRenderCache {
+    pub accent: [f32; 4],
+    pub accent_hover: [f32; 4],
+    pub bg_window: [f32; 4],
+    pub bg_surface: [f32; 4],
+    pub bg_elevated: [f32; 4],
+    pub border: [f32; 4],
+    pub text_primary: [f32; 4],
+    pub text_secondary: [f32; 4],
+    pub text_muted: [f32; 4],
+    pub success: [f32; 4],
+    pub warning: [f32; 4],
+    pub danger: [f32; 4],
+    /// Capture overlay: dimming mask outside the selection.
+    pub mask: [f32; 4],
+    pub selection_border: [f32; 4],
+    pub handle: [f32; 4],
+    pub toolbar_bg: [f32; 4],
+    pub corner_radius: f32,
+    pub pin_corner_radius: f32,
+    pub blur_radius: f32,
+    pub selection_border_width: f32,
+    pub base_font_size: f32,
+    pub line_height: f32,
+    /// Monotonic theme generation; starts at the value passed to
+    /// [`Self::from_tokens`] and increments on every update.
+    pub version: u64,
+    needs_redraw: bool,
+}
+
+/// Fallback used when a palette key is missing or unparseable: opaque magenta
+/// is impossible to miss in a screenshot, unlike a silently-black overlay.
+const FALLBACK_RGBA: [f32; 4] = [1.0, 0.0, 1.0, 1.0];
+
+fn palette_rgba(t: &ThemeTokens, key: &str) -> [f32; 4] {
+    t.palette.get(key).and_then(|v| parse_rgba(v)).unwrap_or(FALLBACK_RGBA)
+}
+
+fn capture_rgba(value: &str) -> [f32; 4] {
+    parse_rgba(value).unwrap_or(FALLBACK_RGBA)
+}
+
+impl ThemeRenderCache {
+    /// Convert tokens once. The fresh cache starts dirty (`needs_redraw`)
+    /// because nothing has been drawn with it yet.
+    pub fn from_tokens(t: &ThemeTokens, version: u64) -> Self {
+        Self {
+            accent: palette_rgba(t, "accent"),
+            accent_hover: palette_rgba(t, "accentHover"),
+            bg_window: palette_rgba(t, "bgWindow"),
+            bg_surface: palette_rgba(t, "bgSurface"),
+            bg_elevated: palette_rgba(t, "bgElevated"),
+            border: palette_rgba(t, "border"),
+            text_primary: palette_rgba(t, "textPrimary"),
+            text_secondary: palette_rgba(t, "textSecondary"),
+            text_muted: palette_rgba(t, "textMuted"),
+            success: palette_rgba(t, "success"),
+            warning: palette_rgba(t, "warning"),
+            danger: palette_rgba(t, "danger"),
+            mask: capture_rgba(&t.capture.mask_color),
+            selection_border: capture_rgba(&t.capture.selection_border_color),
+            handle: capture_rgba(&t.capture.handle_fill),
+            toolbar_bg: capture_rgba(&t.capture.toolbar_bg),
+            corner_radius: t.material.corner_radius as f32,
+            pin_corner_radius: t.material.pin_corner_radius as f32,
+            blur_radius: t.material.blur_radius as f32,
+            selection_border_width: t.capture.selection_border_width,
+            base_font_size: t.typography.base_font_size as f32,
+            line_height: t.typography.line_height,
+            version,
+            needs_redraw: true,
+        }
+    }
+
+    /// Reconvert from new tokens (skin switch / system dark-mode flip).
+    /// Bumps `version` and marks dirty so every renderer repaints once.
+    pub fn update(&mut self, t: &ThemeTokens) {
+        let next_version = self.version.wrapping_add(1);
+        *self = Self::from_tokens(t, next_version);
+    }
+
+    pub fn needs_redraw(&self) -> bool {
+        self.needs_redraw
+    }
+
+    /// Call after repainting with the current values.
+    pub fn mark_clean(&mut self) {
+        self.needs_redraw = false;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -248,5 +349,49 @@ mod tests {
         assert_eq!(parse_rgba("#FF000080").unwrap()[3], 128.0 / 255.0);
         assert_eq!(parse_rgba("#FF0000").unwrap()[3], 1.0);
         assert!(parse_rgba("nope").is_none());
+    }
+
+    #[test]
+    fn render_cache_preconverts_tokens() {
+        let cache = ThemeRenderCache::from_tokens(&default_dark(), 7);
+        // accent #3B82F6, mask #00000080, selection border #3B82F6,
+        // handle #FFFFFF, toolbar #18181BE8, textPrimary #F4F4F5.
+        assert_eq!(cache.accent, parse_rgba("#3B82F6").unwrap());
+        assert_eq!(cache.mask, [0.0, 0.0, 0.0, 128.0 / 255.0]);
+        assert_eq!(cache.selection_border, cache.accent);
+        assert_eq!(cache.handle, [1.0, 1.0, 1.0, 1.0]);
+        assert_eq!(cache.toolbar_bg[3], 232.0 / 255.0);
+        assert_eq!(cache.text_primary, parse_rgba("#F4F4F5").unwrap());
+        assert_eq!(cache.corner_radius, 12.0);
+        assert_eq!(cache.pin_corner_radius, 8.0);
+        assert_eq!(cache.blur_radius, 24.0);
+        assert_eq!(cache.selection_border_width, 2.0);
+        assert_eq!(cache.base_font_size, 14.0);
+        assert_eq!(cache.version, 7);
+        assert!(cache.needs_redraw()); // fresh cache has never been drawn
+    }
+
+    #[test]
+    fn render_cache_update_bumps_version_and_dirties() {
+        let mut cache = ThemeRenderCache::from_tokens(&default_dark(), 1);
+        cache.mark_clean();
+        assert!(!cache.needs_redraw());
+        cache.update(&default_light());
+        assert_eq!(cache.version, 2);
+        assert!(cache.needs_redraw());
+        assert_eq!(cache.text_primary, parse_rgba("#18181B").unwrap());
+        cache.mark_clean();
+        assert!(!cache.needs_redraw());
+        assert_eq!(cache.version, 2); // mark_clean does not bump
+    }
+
+    #[test]
+    fn render_cache_missing_palette_key_falls_back() {
+        let tokens = ThemeTokens::default(); // empty palette, default capture
+        let cache = ThemeRenderCache::from_tokens(&tokens, 0);
+        assert_eq!(cache.accent, FALLBACK_RGBA);
+        assert_eq!(cache.text_primary, FALLBACK_RGBA);
+        // Capture colors come from CaptureStyle defaults, not the palette.
+        assert_eq!(cache.mask, [0.0, 0.0, 0.0, 128.0 / 255.0]);
     }
 }

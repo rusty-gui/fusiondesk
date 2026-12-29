@@ -159,3 +159,209 @@ mod tests {
         h.register("pin.static", "Ctrl+Alt+A").unwrap();
     }
 }
+
+/// Native Windows tray + global hotkeys (M2).
+///
+/// One hidden message window on a dedicated thread owns both: RegisterHotKey
+/// ids map back to feature ids, WM_HOTKEY and tray clicks are forwarded to
+/// the core over an mpsc channel. The thread is the only place Win32 message
+/// pumping happens in the resident core; everything else stays std-only.
+#[cfg(windows)]
+pub mod win_native {
+    use std::collections::HashMap;
+    use std::sync::mpsc::{channel, Receiver, Sender};
+    use std::sync::Mutex;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum NativeEvent {
+        Hotkey(String),
+        TrayCapture,
+        TrayExit,
+    }
+
+    static SENDER: Mutex<Option<Sender<NativeEvent>>> = Mutex::new(None);
+    static ID_TO_FEATURE: Mutex<Option<HashMap<i32, String>>> = Mutex::new(None);
+
+    const WM_TRAY: u32 = 0x8001; // WM_APP + 1
+    const IDM_CAPTURE: usize = 1001;
+    const IDM_EXIT: usize = 1002;
+
+    fn send(ev: NativeEvent) {
+        if let Ok(guard) = SENDER.lock() {
+            if let Some(tx) = guard.as_ref() {
+                let _ = tx.send(ev);
+            }
+        }
+    }
+
+    /// Start the native thread. `bindings` = (feature_id, chord) pairs for
+    /// enabled features only — disabled features register nothing.
+    pub fn start(bindings: Vec<(String, String)>) -> Receiver<NativeEvent> {
+        let (tx, rx) = channel();
+        *SENDER.lock().unwrap() = Some(tx);
+        std::thread::spawn(move || unsafe { run(bindings) });
+        rx
+    }
+
+    unsafe fn run(bindings: Vec<(String, String)>) {
+        use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::RegisterHotKey;
+        use windows_sys::Win32::UI::Shell::{
+            Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
+            NOTIFYICONDATAW,
+        };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, LoadIconW,
+            RegisterClassW, TranslateMessage, IDI_APPLICATION, MSG, WNDCLASSW,
+        };
+
+        extern "system" fn wnd_proc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            use windows_sys::Win32::UI::WindowsAndMessaging::{
+                AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, PostQuitMessage,
+                SetForegroundWindow, TrackPopupMenu, MF_STRING, TPM_RIGHTBUTTON, WM_COMMAND,
+                WM_DESTROY, WM_HOTKEY, WM_RBUTTONUP,
+            };
+            use windows_sys::Win32::Foundation::POINT;
+            match msg {
+                WM_HOTKEY => {
+                    if let Ok(guard) = ID_TO_FEATURE.lock() {
+                        if let Some(map) = guard.as_ref() {
+                            if let Some(feature) = map.get(&(wparam as i32)) {
+                                send(NativeEvent::Hotkey(feature.clone()));
+                            }
+                        }
+                    }
+                    0
+                }
+                WM_TRAY => {
+                    if lparam as u32 == WM_RBUTTONUP {
+                        unsafe {
+                            let menu = CreatePopupMenu();
+                            let capture: Vec<u16> =
+                                "Capture\0".encode_utf16().collect();
+                            let exit: Vec<u16> = "Exit FusionDesk\0".encode_utf16().collect();
+                            AppendMenuW(menu, MF_STRING, IDM_CAPTURE, capture.as_ptr());
+                            AppendMenuW(menu, MF_STRING, IDM_EXIT, exit.as_ptr());
+                            let mut pt: POINT = std::mem::zeroed();
+                            GetCursorPos(&mut pt);
+                            SetForegroundWindow(hwnd);
+                            TrackPopupMenu(
+                                menu,
+                                TPM_RIGHTBUTTON,
+                                pt.x,
+                                pt.y,
+                                0,
+                                hwnd,
+                                std::ptr::null(),
+                            );
+                            DestroyMenu(menu);
+                        }
+                    }
+                    0
+                }
+                WM_COMMAND => {
+                    match wparam {
+                        IDM_CAPTURE => send(NativeEvent::TrayCapture),
+                        IDM_EXIT => {
+                            send(NativeEvent::TrayExit);
+                            unsafe { PostQuitMessage(0) };
+                        }
+                        _ => {}
+                    }
+                    0
+                }
+                WM_DESTROY => {
+                    unsafe { PostQuitMessage(0) };
+                    0
+                }
+                _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+            }
+        }
+
+        let hinstance: HINSTANCE = GetModuleHandleW(std::ptr::null());
+        let class_name: Vec<u16> = "FusionDeskCore\0".encode_utf16().collect();
+        let wc = WNDCLASSW {
+            style: 0,
+            lpfnWndProc: Some(wnd_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: hinstance,
+            hIcon: std::ptr::null_mut(),
+            hCursor: std::ptr::null_mut(),
+            hbrBackground: std::ptr::null_mut(),
+            lpszMenuName: std::ptr::null(),
+            lpszClassName: class_name.as_ptr(),
+        };
+        RegisterClassW(&wc);
+        // Message-only window: HWND_MESSAGE parent = -3.
+        let hwnd = CreateWindowExW(
+            0,
+            class_name.as_ptr(),
+            class_name.as_ptr(),
+            0,
+            0,
+            0,
+            0,
+            0,
+            -3isize as HWND,
+            std::ptr::null_mut(),
+            hinstance,
+            std::ptr::null(),
+        );
+        if hwnd.is_null() {
+            eprintln!("fusion-core: native window creation failed");
+            return;
+        }
+
+        // Global hotkeys for enabled features.
+        let mut id_map: HashMap<i32, String> = HashMap::new();
+        for (i, (feature, chord_str)) in bindings.iter().enumerate() {
+            match crate::hotkey::parse_chord(chord_str) {
+                Ok(chord) => {
+                    let id = 0xF000 + i as i32;
+                    let ok = RegisterHotKey(
+                        hwnd,
+                        id,
+                        chord.modifiers | crate::hotkey::MOD_NOREPEAT,
+                        chord.vk,
+                    );
+                    if ok != 0 {
+                        id_map.insert(id, feature.clone());
+                    } else {
+                        eprintln!(
+                            "fusion-core: RegisterHotKey failed for {feature} ({chord_str}), \
+                             another app may own it"
+                        );
+                    }
+                }
+                Err(e) => eprintln!("fusion-core: bad hotkey for {feature}: {e}"),
+            }
+        }
+        *ID_TO_FEATURE.lock().unwrap() = Some(id_map);
+
+        // Tray icon.
+        let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
+        nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = hwnd;
+        nid.uID = 1;
+        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        nid.uCallbackMessage = WM_TRAY;
+        nid.hIcon = LoadIconW(std::ptr::null_mut(), IDI_APPLICATION);
+        let tip: Vec<u16> = "FusionDesk\0".encode_utf16().collect();
+        nid.szTip[..tip.len().min(128)].copy_from_slice(&tip[..tip.len().min(128)]);
+        Shell_NotifyIconW(NIM_ADD, &nid);
+
+        let mut msg: MSG = std::mem::zeroed();
+        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        Shell_NotifyIconW(NIM_DELETE, &nid);
+    }
+}

@@ -28,9 +28,15 @@ fn main() {
 
     match role {
         WorkerKind::Core => run_core(),
+        WorkerKind::Capture => {
+            if let Err(e) = fusion_capture::run() {
+                eprintln!("fusion-capture: {e}");
+                std::process::exit(1);
+            }
+        }
         other => {
-            // Workers land in M2-M5. Exit cleanly so the reaper logic and
-            // spawn path can already be exercised end to end.
+            // Remaining workers land in M3-M5. Exit cleanly so the reaper
+            // logic and spawn path can already be exercised end to end.
             eprintln!("fusiondesk worker role={} not implemented yet (see roadmap)", other.role_arg());
         }
     }
@@ -40,6 +46,54 @@ fn run_core() {
     let cfg = FeaturesFile::load(&config_path()).unwrap_or_default();
     let manager = Arc::new(Mutex::new(FeatureManager::from_config(&cfg)));
     let _guard = fusion_core::platform::WorkerGuard::new().ok();
+
+    // Theme broadcast skeleton (M2): version bumps on /theme/set; workers
+    // learn it via IPC ThemeUpdated events (proto) — transport lands with
+    // the named-pipe channel, the versioning contract is fixed now.
+    let theme_version = Arc::new(std::sync::atomic::AtomicU64::new(1));
+    let tv = theme_version.clone();
+
+    // Native tray + hotkeys (Windows): enabled features only.
+    #[cfg(windows)]
+    {
+        let bindings: Vec<(String, String)> = {
+            let m = manager.lock().unwrap();
+            CATALOGUE
+                .iter()
+                .filter(|s| m.state(s.id) != Some(fusion_core::features::FeatureState::Disabled))
+                .filter_map(|s| s.default_hotkey.map(|h| (s.id.to_string(), h.to_string())))
+                .collect()
+        };
+        let rx = fusion_core::platform::win_native::start(bindings);
+        let mgr_events = manager.clone();
+        std::thread::spawn(move || {
+            use fusion_core::platform::win_native::NativeEvent;
+            for ev in rx {
+                let start_capture = match &ev {
+                    NativeEvent::Hotkey(f) => f == "capture.basic",
+                    NativeEvent::TrayCapture => true,
+                    NativeEvent::TrayExit => false,
+                };
+                if start_capture {
+                    let mut m = mgr_events.lock().unwrap();
+                    if m.ensure_ready("capture.basic").is_ok()
+                        && !m.worker_pids.contains_key(&WorkerKind::Capture)
+                    {
+                        match fusion_core::platform::spawn_worker(WorkerKind::Capture) {
+                            Ok(child) => {
+                                m.worker_pids.insert(WorkerKind::Capture, child.id());
+                            }
+                            Err(e) => eprintln!("fusion-core: spawn capture: {e}"),
+                        }
+                    }
+                } else if let NativeEvent::Hotkey(feature) = &ev {
+                    eprintln!("fusion-core: hotkey {feature} (worker lands in M3+)");
+                } else if ev == NativeEvent::TrayExit {
+                    std::process::exit(0);
+                }
+            }
+        });
+    }
 
     let mgr = manager.clone();
     let handler: Arc<rpc::Handler> = Arc::new(Box::new(move |req: &Request| {
@@ -75,6 +129,26 @@ fn run_core() {
                     Err(e) => (400, format!("{{\"error\":\"{e}\"}}")),
                 }
             }
+            "/capture" => {
+                let mut m = mgr.lock().unwrap();
+                match m.ensure_ready("capture.basic") {
+                    Ok(_) => {
+                        if m.worker_pids.contains_key(&WorkerKind::Capture) {
+                            (200, "{\"ok\":true,\"already_running\":true}".into())
+                        } else {
+                            match fusion_core::platform::spawn_worker(WorkerKind::Capture) {
+                                Ok(child) => {
+                                    let pid = child.id();
+                                    m.worker_pids.insert(WorkerKind::Capture, pid);
+                                    (200, format!("{{\"ok\":true,\"pid\":{pid}}}"))
+                                }
+                                Err(e) => (500, format!("{{\"error\":\"{e}\"}}")),
+                            }
+                        }
+                    }
+                    Err(e) => (400, format!("{{\"error\":\"{e}\"}}")),
+                }
+            }
             "/theme/set" => {
                 // M1: validate + compile tokens to CSS vars; broadcasting to
                 // workers lands with capture/ui in M2/M3.
@@ -85,10 +159,14 @@ fn run_core() {
                     fusion_theme::default_light()
                 };
                 match fusion_theme::validate(&tokens) {
-                    Ok(()) => (200, format!(
-                        "{{\"ok\":true,\"css_vars_bytes\":{}}}",
-                        fusion_theme::tokens_to_css_vars(&tokens).len()
-                    )),
+                    Ok(()) => {
+                        let version =
+                            tv.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                        (200, format!(
+                            "{{\"ok\":true,\"theme_version\":{version},\"css_vars_bytes\":{}}}",
+                            fusion_theme::tokens_to_css_vars(&tokens).len()
+                        ))
+                    }
                     Err(e) => (400, format!("{{\"error\":\"{e}\"}}")),
                 }
             }

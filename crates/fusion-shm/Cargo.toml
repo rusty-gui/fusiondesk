@@ -1,0 +1,19 @@
+[package]
+name = "fusion-shm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "FusionDesk shared-memory image slots: POSIX shm / Windows file mapping, refcount + lease reclaim, seqlock frame sequence"
+
+[dependencies]
+fusion-proto = { path = "../fusion-proto" }
+
+# Linux/macOS talk to shm_open/mmap directly via extern "C" declarations in
+# src/sys.rs, so no libc crate is needed. Windows uses windows-sys.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security", # CreateFileMappingW's SECURITY_ATTRIBUTES parameter
+    "Win32_System_Memory",
+] }
