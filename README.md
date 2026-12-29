@@ -4,13 +4,13 @@
 
 FusionDesk 把截图、贴图、OCR、划词翻译、JS 插件与自定义皮肤做成「微内核守护进程 + 按需子进程池」：重型模块（OCR、录屏、WebView UI）只在用时启动，闲置超时直接退出进程，由操作系统 100% 回收物理内存。没开启的功能不占内存、不抢热键、不装钩子。
 
-> 状态：**M4（三级 OCR + 贴图选字 + 自动马赛克 + TTS）**，见 [docs/m4.md](docs/m4.md)。内存与延迟数字为设计目标，待 Windows 实测，不作实测宣称。
+> 状态：**v1.0.0（M1–M5 全阶段）**，见 [docs/m5.md](docs/m5.md)。内存与延迟数字为设计目标，待 Windows 实测，不作实测宣称。
 
 ## 为什么多进程
 
 `drop()` / `delete` 不等于把内存还给操作系统：堆碎片与 WebView 进程树会长期扣留物理页。把重型、低频模块拆成独立子进程，闲置退出即毫秒级 100% 回收——这是本项目全部内存预算的地基。
 
-## 内存预算（设计目标，待实测）
+## 内存预算（Linux core 空载 RSS 实测约 3 MB；Windows 待实测）
 
 | 状态 | 存活进程 | 目标 RSS |
 |---|---|---|
@@ -47,7 +47,7 @@ FusionDesk 把截图、贴图、OCR、划词翻译、JS 插件与自定义皮肤
 | **M2** ✅ | 极速截图/贴图/标注 + 皮肤双端热更 | 热键→冻结层 <35 ms（待实测）；换肤双端同步机制已备 |
 | **M3** ✅ | 划词翻译 + QuickJS `.potext` 插件 + 按需 WebView | 关窗 45 s 后总内存回落 <20 MB（待实测）；截图直译零落盘（管线已测） |
 | **M4** ✅ 本版 | 三级 OCR、贴图选字、自动马赛克、TTS | OCR 闲置退出后物理内存 100% 归还（待实测）；PP-OCR 解码下一迭代 |
-| M5 | 滚动长图、录屏、可视化皮肤编辑器 | 长图不爆 GPU 纹理；无录制时常驻不涨 |
+| **M5** ✅ 本版 | 滚动长图、录屏、皮肤编辑器、PP-OCR 解码 | 瓦片溢写防爆内存；无录制时 media 不启动；Windows 实测待 Gui |
 
 ## 开发
 
@@ -64,3 +64,12 @@ curl "http://127.0.0.1:60828/feature/disable?id=ocr.local"
 ## 参考与许可证
 
 功能与交互参考 PixPin、Pot、ShareX、Flameshot 等同类软件的公开行为与文档，**只学方法、不复制代码**；Pot 为 GPL-3.0，其代码不进入本仓库。本项目 MIT，见 [LICENSE](LICENSE)。
+
+## 使用说明（v1.0.0）
+
+下载 Release 的 `fusiondesk-portable.zip` 解压，运行 `fusiondesk.exe`（core 常驻托盘）。
+热键：截图 Ctrl+Alt+A、划词翻译 Alt+D、截图翻译 Alt+S、皮肤急救重置 Ctrl+Shift+Alt+R（以 features.json 为准）。
+本地 RPC：`http://127.0.0.1:60828/health`、`/feature/list`、`/selection_translate`、`/capture`、`/theme/set?id=default-light`。
+皮肤：`skins/` 内置深/浅两套；设置页皮肤编辑器可改色板并导出 `.fskin`。
+OCR/录屏重型模块按需启动、闲置退出；PP-OCR 模型与 FFmpeg 均为 sidecar 按需下载 + SHA-256 校验，不在安装包内。
+配置示例见 `fusiondesk.ini.example`。任何 API key 只由用户运行时自备，仓库与程序内无内置 key。

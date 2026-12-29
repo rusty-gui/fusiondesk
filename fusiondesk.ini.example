@@ -1,0 +1,14 @@
+# FusionDesk example config (copy to features.json dir; no keys in repo)
+# Translation/OCR cloud keys are user-supplied at runtime only.
+[core]
+rpc_addr=127.0.0.1:60828
+ui_mode=balanced
+[media]
+idle_ttl_secs=90
+ffmpeg_manifest_url=
+[ocr]
+idle_ttl_secs=90
+ppocr_manifest_url=
+[theme]
+skin=default-dark
+reset_hotkey=Ctrl+Shift+Alt+R

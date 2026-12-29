@@ -43,18 +43,17 @@ fn main() {
             }
         }
         WorkerKind::Ui => run_ui(),
+        WorkerKind::Media => {
+            if let Err(e) = fusion_media::run() {
+                eprintln!("fusion-media: {e}");
+                std::process::exit(1);
+            }
+        }
         WorkerKind::Ocr => {
             if let Err(e) = fusion_ocr::worker::run() {
                 eprintln!("fusion-ocr: {e}");
                 std::process::exit(1);
             }
-        }
-        other => {
-            // Remaining workers land in M4-M5.
-            eprintln!(
-                "fusiondesk worker role={} not implemented yet (see roadmap)",
-                other.role_arg()
-            );
         }
     }
 }
@@ -79,7 +78,10 @@ fn run_ui() {
             .unwrap_or("balanced"),
     )
     .unwrap_or_default();
-    let html = if page == "settings" {
+    let html = if page == "skin_editor" {
+        let tokens = serde_json::to_string(&fusion_theme::default_dark()).unwrap_or_default();
+        fusion_ui::pages::skin_editor_page(&tokens)
+    } else if page == "settings" {
         let features: Vec<(String, bool)> = CATALOGUE
             .iter()
             .map(|spec| (spec.id.to_string(), spec.default_enabled))
@@ -101,7 +103,7 @@ fn run_ui() {
     {
         let theme = fusion_theme::default_dark();
         if let Err(e) = fusion_ui::webview::run_window("FusionDesk", html, mode, &theme, |msg| {
-            eprintln!("fusion-ui ipc: {msg}");
+            handle_ui_ipc(msg);
         }) {
             eprintln!("fusion-ui: {e}");
             std::process::exit(1);
@@ -112,6 +114,47 @@ fn run_ui() {
         let _ = html;
         eprintln!("fusion-ui: built without webview feature; rebuild with --features webview");
         std::process::exit(1);
+    }
+}
+
+/// UI IPC: skin export writes a .fskin beside the config; other
+/// messages are logged (copy/tts handled by their workers).
+fn handle_ui_ipc(msg: &str) {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(msg) else {
+        eprintln!("fusion-ui ipc: {msg}");
+        return;
+    };
+    if v.get("cmd").and_then(|c| c.as_str()) == Some("export_skin") {
+        let manifest: fusion_theme::fskin::SkinManifest =
+            serde_json::from_value(v.get("manifest").cloned().unwrap_or_default())
+                .unwrap_or_default();
+        let tokens: Result<fusion_proto::ThemeTokens, String> =
+            serde_json::from_value(v.get("tokens").cloned().unwrap_or_default())
+                .map_err(|e| e.to_string());
+        match tokens.and_then(|t| {
+            fusion_theme::fskin::export_fskin(&manifest, &t).map_err(|e| e.to_string())
+        }) {
+            Ok(bytes) => {
+                let dir = config_path()
+                    .parent()
+                    .map(|p| p.join("skins"))
+                    .unwrap_or_else(|| std::path::PathBuf::from("skins"));
+                let _ = std::fs::create_dir_all(&dir);
+                let safe: String = manifest
+                    .name
+                    .chars()
+                    .filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_')
+                    .collect();
+                let path = dir.join(format!("{}.fskin", if safe.is_empty() { "skin".into() } else { safe }));
+                match std::fs::write(&path, bytes) {
+                    Ok(()) => eprintln!("fusion-ui: skin exported to {}", path.display()),
+                    Err(e) => eprintln!("fusion-ui: skin export write: {e}"),
+                }
+            }
+            Err(e) => eprintln!("fusion-ui: skin export: {e}"),
+        }
+    } else {
+        eprintln!("fusion-ui ipc: {msg}");
     }
 }
 
@@ -151,6 +194,11 @@ fn run_core() {
                 .filter_map(|s| s.default_hotkey.map(|h| (s.id.to_string(), h.to_string())))
                 .collect()
         };
+        let mut bindings = bindings;
+        bindings.push((
+            "theme.reset".to_string(),
+            fusion_theme::fskin::RESET_HOTKEY.to_string(),
+        ));
         let rx = fusion_core::platform::win_native::start(bindings);
         let mgr_events = manager.clone();
         std::thread::spawn(move || {
@@ -187,8 +235,11 @@ fn run_core() {
                                 let _ = s.read_to_string(&mut buf);
                             }
                         });
+                    } else if feature == "theme.reset" {
+                        let _ = fusion_theme::fskin::reset_to_default();
+                        eprintln!("fusion-core: theme reset to default (emergency hotkey)");
                     } else {
-                        eprintln!("fusion-core: hotkey {feature} (worker lands in M4+)");
+                        eprintln!("fusion-core: hotkey {feature}");
                     }
                 } else if ev == NativeEvent::TrayExit {
                     std::process::exit(0);
@@ -205,7 +256,7 @@ fn run_core() {
             "/health" => (
                 200,
                 format!(
-                    "{{\"name\":\"fusiondesk\",\"version\":\"{}\",\"milestone\":\"M3\"}}",
+                    "{{\"name\":\"fusiondesk\",\"version\":\"{}\",\"milestone\":\"M5\"}}",
                     env!("CARGO_PKG_VERSION")
                 ),
             ),
@@ -347,7 +398,7 @@ fn run_core() {
             }
             _ => (
                 501,
-                "{\"error\":\"worker not implemented yet (roadmap M4-M5)\"}".into(),
+                "{\"error\":\"unknown route\"}".into(),
             ),
         }
     }));

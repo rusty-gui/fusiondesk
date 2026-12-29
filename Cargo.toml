@@ -1,9 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["crates/fusion-proto", "crates/fusion-theme", "crates/fusion-core", "crates/fusion-capture", "crates/fusion-shm", "crates/fusion-ui", "crates/fusion-plugin", "crates/fusion-ocr"]
+members = ["crates/fusion-proto", "crates/fusion-theme", "crates/fusion-core", "crates/fusion-capture", "crates/fusion-shm", "crates/fusion-ui", "crates/fusion-plugin", "crates/fusion-ocr", "crates/fusion-media"]
 
 [workspace.package]
-version = "0.4.0"
+version = "1.0.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/rusty-gui/fusiondesk"

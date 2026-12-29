@@ -15,6 +15,7 @@
 
 pub mod cloud;
 pub mod mosaic;
+pub mod ppocr;
 pub mod select;
 pub mod sidecar;
 pub mod tts;

@@ -5,6 +5,8 @@
 //! WebView UI consumes it as CSS custom properties. Skins contain no
 //! JavaScript; custom CSS is sanitized (no external URLs / @import).
 
+pub mod fskin;
+
 use fusion_proto::ThemeTokens;
 use std::collections::BTreeMap;
 
