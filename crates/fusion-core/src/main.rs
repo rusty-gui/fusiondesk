@@ -43,6 +43,12 @@ fn main() {
             }
         }
         WorkerKind::Ui => run_ui(),
+        WorkerKind::Ocr => {
+            if let Err(e) = fusion_ocr::worker::run() {
+                eprintln!("fusion-ocr: {e}");
+                std::process::exit(1);
+            }
+        }
         other => {
             // Remaining workers land in M4-M5.
             eprintln!(

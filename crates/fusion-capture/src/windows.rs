@@ -860,3 +860,107 @@ pub fn copy_to_clipboard(frame: &FrameBuffer) -> Result<(), String> {
     }
     Ok(())
 }
+
+/// Draw text into a frame with a real system font (Microsoft YaHei UI,
+/// CJK-capable) via GDI: render into a 32-bit DIB section pre-filled
+/// with the frame pixels, DrawTextW with ellipsis, read pixels back.
+/// Font size binary-searches down until the text fits the rect width.
+pub fn draw_text_system_font(
+    frame: &mut FrameBuffer,
+    rect: Rect,
+    text: &str,
+    color: crate::annotate::Color,
+) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::{RECT, SIZE};
+    use windows_sys::Win32::Graphics::Gdi::{
+        CreateCompatibleDC, CreateDIBSection, CreateFontW, DeleteDC, DeleteObject, DrawTextW,
+        GetTextExtentPoint32W, SelectObject, SetBkMode, SetTextColor, BITMAPINFO, BITMAPINFOHEADER,
+        BI_RGB, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_LEFT,
+        DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_NORMAL, OUT_DEFAULT_PRECIS, TRANSPARENT,
+    };
+    if rect.width <= 0 || rect.height <= 0 || text.is_empty() {
+        return Ok(());
+    }
+    unsafe {
+        let dc = CreateCompatibleDC(std::ptr::null_mut());
+        if dc.is_null() {
+            return Err("GDI CreateCompatibleDC failed".into());
+        }
+        let mut bmi: BITMAPINFO = std::mem::zeroed();
+        bmi.bmiHeader = BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: frame.width as i32,
+            biHeight: -(frame.height as i32), // top-down
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            ..std::mem::zeroed()
+        };
+        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+        let dib = CreateDIBSection(dc, &bmi, 0, &mut bits, std::ptr::null_mut(), 0);
+        if dib.is_null() || bits.is_null() {
+            DeleteDC(dc);
+            return Err("GDI CreateDIBSection failed".into());
+        }
+        // Copy frame in (tight rows; DIB rows are width*4 for 32bpp).
+        let dst = std::slice::from_raw_parts_mut(bits as *mut u8, frame.width as usize * frame.height as usize * 4);
+        for y in 0..frame.height as usize {
+            let src = &frame.pixels[y * frame.stride..y * frame.stride + frame.width as usize * 4];
+            dst[y * frame.width as usize * 4..(y + 1) * frame.width as usize * 4].copy_from_slice(src);
+        }
+        let old_bmp = SelectObject(dc, dib);
+        SetBkMode(dc, TRANSPARENT as i32);
+        SetTextColor(dc, (color.r as u32) | ((color.g as u32) << 8) | ((color.b as u32) << 16));
+        let wide_text = wide(text);
+        let face = wide("Microsoft YaHei UI");
+        // Largest size <= rect height whose extent fits rect width.
+        let mut chosen = 8i32;
+        let mut lo = 8i32;
+        let mut hi = rect.height.max(8);
+        while lo <= hi {
+            let mid = (lo + hi) / 2;
+            let font = CreateFontW(-mid, 0, 0, 0, FW_NORMAL as i32, 0, 0, 0,
+                DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32,
+                CLEARTYPE_QUALITY as u32, (DEFAULT_PITCH | FF_DONTCARE) as u32, face.as_ptr());
+            if font.is_null() {
+                break;
+            }
+            let old_font = SelectObject(dc, font);
+            let mut size: SIZE = std::mem::zeroed();
+            GetTextExtentPoint32W(dc, wide_text.as_ptr(), (wide_text.len() - 1) as i32, &mut size);
+            SelectObject(dc, old_font);
+            DeleteObject(font);
+            if size.cx <= rect.width {
+                chosen = mid;
+                lo = mid + 1;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        let font = CreateFontW(-chosen, 0, 0, 0, FW_NORMAL as i32, 0, 0, 0,
+            DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32,
+            CLEARTYPE_QUALITY as u32, (DEFAULT_PITCH | FF_DONTCARE) as u32, face.as_ptr());
+        if !font.is_null() {
+            let old_font = SelectObject(dc, font);
+            let mut rc = RECT { left: rect.x, top: rect.y, right: rect.x + rect.width, bottom: rect.y + rect.height };
+            DrawTextW(dc, wide_text.as_ptr(), (wide_text.len() - 1) as i32, &mut rc,
+                DT_LEFT | DT_SINGLELINE | DT_VCENTER);
+            SelectObject(dc, old_font);
+            DeleteObject(font);
+        }
+        // Read back, preserving original alpha (GDI writes alpha=0).
+        for y in 0..frame.height as usize {
+            for x in 0..frame.width as usize {
+                let o = (y * frame.width as usize + x) * 4;
+                let alpha = frame.pixels[y * frame.stride + x * 4 + 3];
+                frame.pixels[y * frame.stride + x * 4..y * frame.stride + x * 4 + 3]
+                    .copy_from_slice(&dst[o..o + 3]);
+                frame.pixels[y * frame.stride + x * 4 + 3] = alpha;
+            }
+        }
+        SelectObject(dc, old_bmp);
+        DeleteObject(dib);
+        DeleteDC(dc);
+    }
+    Ok(())
+}

@@ -317,12 +317,13 @@ fn is_dark(bgra: [u8; 4]) -> bool {
     (0.114 * bgra[0] as f32 + 0.587 * bgra[1] as f32 + 0.299 * bgra[2] as f32) < 128.0
 }
 
-/// Render translations over the original line boxes. Text uses the
-/// capture crate's bitmap font (ASCII); CJK glyphs are placeholders
-/// until the native text layer draws over the same layout (M4) — the
-/// panel output always carries the exact translation text.
+/// Render translations over the original line boxes. On Windows the
+/// text is drawn with a real CJK system font (Microsoft YaHei UI via
+/// GDI, size fitted to the box); elsewhere the capture crate's ASCII
+/// bitmap font is the fallback.
 pub fn render_overlay(frame: &FrameBuffer, lines: &[TranslatedLine]) -> FrameBuffer {
     let mut out = frame.clone();
+    #[allow(unused_mut)]
     let mut doc = AnnotationDoc::default();
     for line in lines {
         if line.skipped || line.translated.is_empty() {
@@ -346,6 +347,16 @@ pub fn render_overlay(frame: &FrameBuffer, lines: &[TranslatedLine]) -> FrameBuf
                 a: 255,
             }
         };
+        #[cfg(windows)]
+        {
+            let _ = fusion_capture::windows::draw_text_system_font(
+                &mut out,
+                rect,
+                &line.translated,
+                color,
+            );
+        }
+        #[cfg(not(windows))]
         doc.add(AnnotationItem::Text {
             pos: Point::new(rect.x, rect.y),
             text: line.translated.clone(),

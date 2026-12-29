@@ -12,6 +12,7 @@ fusion-theme = { path = "../fusion-theme" }
 fusion-capture = { path = "../fusion-capture" }
 fusion-plugin = { path = "../fusion-plugin" }
 fusion-ui = { path = "../fusion-ui" }
+fusion-ocr = { path = "../fusion-ocr" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 

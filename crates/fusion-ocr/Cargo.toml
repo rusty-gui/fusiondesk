@@ -1,0 +1,37 @@
+[package]
+name = "fusion-ocr"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "FusionDesk OCR worker: three-tier OCR (system / PP-OCR sidecar / cloud), pin word selection, auto-mosaic, TTS"
+
+[dependencies]
+fusion-capture = { path = "../fusion-capture" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = "0.10"
+ureq = { version = "2", features = ["tls", "json", "native-certs"], default-features = false }
+
+[features]
+default = []
+# Real ONNX Runtime session for PP-OCR. Off by default: the runtime is a
+# heavy sidecar; without it the tier reports an explicit error and the
+# chain falls through to cloud instead of pretending to recognize.
+ppocr = ["dep:ort"]
+
+[dependencies.ort]
+version = "2.0.0-rc.9"
+optional = true
+default-features = false
+features = ["std", "ndarray", "download-binaries", "tls-native"]
+
+[target.'cfg(windows)'.dependencies.windows]
+version = "0.58"
+features = [
+  "Foundation", "Foundation_Collections",
+  "Globalization",
+  "Graphics_Imaging",
+  "Media_Ocr",
+  "Storage_Streams",
+]
