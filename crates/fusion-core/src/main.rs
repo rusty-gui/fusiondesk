@@ -15,7 +15,9 @@ fn config_path() -> std::path::PathBuf {
     let base = std::env::var("APPDATA")
         .or_else(|_| std::env::var("XDG_CONFIG_HOME"))
         .unwrap_or_else(|_| ".".into());
-    std::path::Path::new(&base).join("FusionDesk").join("features.json")
+    std::path::Path::new(&base)
+        .join("FusionDesk")
+        .join("features.json")
 }
 
 fn main() {
@@ -34,12 +36,91 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        WorkerKind::Plugin => {
+            if let Err(e) = fusion_plugin::run() {
+                eprintln!("fusion-plugin: {e}");
+                std::process::exit(1);
+            }
+        }
+        WorkerKind::Ui => run_ui(),
         other => {
-            // Remaining workers land in M3-M5. Exit cleanly so the reaper
-            // logic and spawn path can already be exercised end to end.
-            eprintln!("fusiondesk worker role={} not implemented yet (see roadmap)", other.role_arg());
+            // Remaining workers land in M4-M5.
+            eprintln!(
+                "fusiondesk worker role={} not implemented yet (see roadmap)",
+                other.role_arg()
+            );
         }
     }
+}
+
+/// UI worker: reads one JSON line on stdin describing the page, then
+/// shows the WebView window. Exits after close + retention (balanced),
+/// returning all WebView memory to the OS.
+fn run_ui() {
+    use std::io::BufRead;
+    let mut line = String::new();
+    let _ = std::io::stdin().lock().read_line(&mut line);
+    let payload: serde_json::Value =
+        serde_json::from_str(&line).unwrap_or_else(|_| serde_json::json!({}));
+    let page = payload
+        .get("page")
+        .and_then(|p| p.as_str())
+        .unwrap_or("translate");
+    let mode = fusion_ui::UiMode::from_str(
+        payload
+            .get("ui_mode")
+            .and_then(|m| m.as_str())
+            .unwrap_or("balanced"),
+    )
+    .unwrap_or_default();
+    let html = if page == "settings" {
+        let features: Vec<(String, bool)> = CATALOGUE
+            .iter()
+            .map(|spec| (spec.id.to_string(), spec.default_enabled))
+            .collect();
+        fusion_ui::pages::settings_page(mode.as_str(), &features)
+    } else {
+        let state: fusion_ui::pages::TranslatePageState = serde_json::from_value(
+            payload.get("state").cloned().unwrap_or_default(),
+        )
+        .unwrap_or(fusion_ui::pages::TranslatePageState {
+            original: String::new(),
+            from: "auto".into(),
+            to: "zh-CN".into(),
+            cards: Vec::new(),
+        });
+        fusion_ui::pages::translate_page(&state)
+    };
+    #[cfg(feature = "webview")]
+    {
+        let theme = fusion_theme::default_dark();
+        if let Err(e) = fusion_ui::webview::run_window("FusionDesk", html, mode, &theme, |msg| {
+            eprintln!("fusion-ui ipc: {msg}");
+        }) {
+            eprintln!("fusion-ui: {e}");
+            std::process::exit(1);
+        }
+    }
+    #[cfg(not(feature = "webview"))]
+    {
+        let _ = html;
+        eprintln!("fusion-ui: built without webview feature; rebuild with --features webview");
+        std::process::exit(1);
+    }
+}
+
+fn spawn_ui(payload: serde_json::Value) -> Result<(), String> {
+    use std::io::Write;
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut child = std::process::Command::new(exe)
+        .arg("--role=ui")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("spawn ui: {e}"))?;
+    if let Some(stdin) = child.stdin.as_mut() {
+        let _ = writeln!(stdin, "{payload}");
+    }
+    Ok(())
 }
 
 fn run_core() {
@@ -87,7 +168,22 @@ fn run_core() {
                         }
                     }
                 } else if let NativeEvent::Hotkey(feature) = &ev {
-                    eprintln!("fusion-core: hotkey {feature} (worker lands in M3+)");
+                    if feature == "translate.selection" {
+                        // Fire-and-forget via RPC loopback so the same
+                        // path serves hotkey, Pot compat and SnipDo.
+                        std::thread::spawn(|| {
+                            use std::io::{Read, Write};
+                            if let Ok(mut s) = std::net::TcpStream::connect(rpc::RPC_ADDR) {
+                                let _ = s.write_all(
+                                    b"GET /selection_translate HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+                                );
+                                let mut buf = String::new();
+                                let _ = s.read_to_string(&mut buf);
+                            }
+                        });
+                    } else {
+                        eprintln!("fusion-core: hotkey {feature} (worker lands in M4+)");
+                    }
                 } else if ev == NativeEvent::TrayExit {
                     std::process::exit(0);
                 }
@@ -95,21 +191,30 @@ fn run_core() {
         });
     }
 
+    let plugin = Arc::new(fusion_core::plugin_client::PluginClient::new());
     let mgr = manager.clone();
+    let plugin_rpc = plugin.clone();
     let handler: Arc<rpc::Handler> = Arc::new(Box::new(move |req: &Request| {
         match req.path.as_str() {
-            "/health" => (200, format!(
-                "{{\"name\":\"fusiondesk\",\"version\":\"{}\",\"milestone\":\"M1\"}}",
-                env!("CARGO_PKG_VERSION")
-            )),
+            "/health" => (
+                200,
+                format!(
+                    "{{\"name\":\"fusiondesk\",\"version\":\"{}\",\"milestone\":\"M3\"}}",
+                    env!("CARGO_PKG_VERSION")
+                ),
+            ),
             "/feature/list" => {
                 let m = mgr.lock().unwrap();
                 let items: Vec<String> = CATALOGUE
                     .iter()
                     .map(|s| {
                         let state = format!("{:?}", m.state(s.id).unwrap());
-                        format!("{{\"id\":\"{}\",\"worker\":\"{}\",\"state\":\"{}\"}}",
-                                s.id, s.worker.role_arg(), state)
+                        format!(
+                            "{{\"id\":\"{}\",\"worker\":\"{}\",\"state\":\"{}\"}}",
+                            s.id,
+                            s.worker.role_arg(),
+                            state
+                        )
                     })
                     .collect();
                 (200, format!("{{\"features\":[{}]}}", items.join(",")))
@@ -160,17 +265,84 @@ fn run_core() {
                 };
                 match fusion_theme::validate(&tokens) {
                     Ok(()) => {
-                        let version =
-                            tv.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-                        (200, format!(
-                            "{{\"ok\":true,\"theme_version\":{version},\"css_vars_bytes\":{}}}",
-                            fusion_theme::tokens_to_css_vars(&tokens).len()
-                        ))
+                        let version = tv.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                        (
+                            200,
+                            format!(
+                                "{{\"ok\":true,\"theme_version\":{version},\"css_vars_bytes\":{}}}",
+                                fusion_theme::tokens_to_css_vars(&tokens).len()
+                            ),
+                        )
                     }
                     Err(e) => (400, format!("{{\"error\":\"{e}\"}}")),
                 }
             }
-            _ => (501, "{\"error\":\"worker not implemented yet (roadmap M2-M5)\"}".into()),
+            "/translate" => {
+                let body: serde_json::Value =
+                    serde_json::from_str(&req.body).unwrap_or_else(|_| serde_json::json!({}));
+                let payload = serde_json::json!({
+                    "cmd": "translate",
+                    "text": body.get("text").and_then(|t| t.as_str()).unwrap_or(""),
+                    "from": body.get("from").and_then(|t| t.as_str()).unwrap_or("auto"),
+                    "to": body.get("to").and_then(|t| t.as_str()).unwrap_or("zh-CN"),
+                });
+                match plugin_rpc.request(&payload) {
+                    Ok(resp) => (200, resp.to_string()),
+                    Err(e) => (500, format!("{{\"error\":\"{e}\"}}")),
+                }
+            }
+            "/selection_translate" => {
+                let payload = serde_json::json!({
+                    "cmd": "selection_translate",
+                    "from": rpc::query_param(&req.query, "from").unwrap_or("auto"),
+                    "to": rpc::query_param(&req.query, "to").unwrap_or("zh-CN"),
+                });
+                match plugin_rpc.request(&payload) {
+                    Ok(resp) => {
+                        // Show the translate window when we have outcomes.
+                        if resp.get("outcomes").is_some() {
+                            let cards: Vec<serde_json::Value> = resp["outcomes"]
+                                .as_array()
+                                .map(|arr| {
+                                    arr.iter()
+                                        .map(|o| {
+                                            serde_json::json!({
+                                                "instance": o["instance"],
+                                                "ok": o["ok"],
+                                                "text": o["text"],
+                                                "error": o["error"],
+                                                "elapsed_ms": o["elapsed_ms"],
+                                            })
+                                        })
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            let _ = spawn_ui(serde_json::json!({
+                                "page": "translate",
+                                "ui_mode": "balanced",
+                                "state": {
+                                    "original": resp["original"],
+                                    "from": "auto",
+                                    "to": "zh-CN",
+                                    "cards": cards,
+                                },
+                            }));
+                        }
+                        (200, resp.to_string())
+                    }
+                    Err(e) => (500, format!("{{\"error\":\"{e}\"}}")),
+                }
+            }
+            "/input_translate" => {
+                match spawn_ui(serde_json::json!({"page": "settings", "ui_mode": "balanced"})) {
+                    Ok(()) => (200, "{\"ok\":true}".into()),
+                    Err(e) => (500, format!("{{\"error\":\"{e}\"}}")),
+                }
+            }
+            _ => (
+                501,
+                "{\"error\":\"worker not implemented yet (roadmap M4-M5)\"}".into(),
+            ),
         }
     }));
 

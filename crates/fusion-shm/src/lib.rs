@@ -37,11 +37,18 @@ pub enum ShmError {
     AlreadyExists(String),
     NotFound(String),
     /// Header read from an existing slot does not describe a sane image.
-    CorruptHeader { width: u32, height: u32, stride: u32 },
+    CorruptHeader {
+        width: u32,
+        height: u32,
+        stride: u32,
+    },
     /// Only the creating handle may destroy (unlink) a slot.
     NotOwner(String),
     UnsupportedPlatform,
-    Os { op: &'static str, code: i32 },
+    Os {
+        op: &'static str,
+        code: i32,
+    },
 }
 
 impl std::fmt::Display for ShmError {
@@ -50,11 +57,17 @@ impl std::fmt::Display for ShmError {
             ShmError::InvalidName(n) => write!(f, "invalid shm slot name: {n:?}"),
             ShmError::AlreadyExists(n) => write!(f, "shm slot already exists: {n}"),
             ShmError::NotFound(n) => write!(f, "shm slot not found: {n}"),
-            ShmError::CorruptHeader { width, height, stride } => {
+            ShmError::CorruptHeader {
+                width,
+                height,
+                stride,
+            } => {
                 write!(f, "corrupt shm header: {width}x{height} stride {stride}")
             }
             ShmError::NotOwner(n) => write!(f, "only the creator may destroy shm slot: {n}"),
-            ShmError::UnsupportedPlatform => write!(f, "shared memory unsupported on this platform"),
+            ShmError::UnsupportedPlatform => {
+                write!(f, "shared memory unsupported on this platform")
+            }
             ShmError::Os { op, code } => write!(f, "{op} failed: OS error {code}"),
         }
     }
@@ -150,7 +163,11 @@ impl ShmSlot {
         // Fresh POSIX shm / file-mapping memory is zero-filled; write the
         // header before publishing the name so openers never see a blank one.
         unsafe { std::ptr::write(mapping.ptr as *mut ShmImageHeader, header) };
-        Ok(Self { name: logical, mapping, owner: true })
+        Ok(Self {
+            name: logical,
+            mapping,
+            owner: true,
+        })
     }
 
     /// Open an existing slot by name. The header is read first to learn the
@@ -177,7 +194,11 @@ impl ShmSlot {
             });
         }
         let mapping = sys::open_mapping(&logical, len)?;
-        Ok(Self { name: logical, mapping, owner: false })
+        Ok(Self {
+            name: logical,
+            mapping,
+            owner: false,
+        })
     }
 
     pub fn name(&self) -> &str {
@@ -224,10 +245,7 @@ impl ShmSlot {
     pub fn pixels_mut(&mut self) -> &mut [u8] {
         let offset = std::mem::size_of::<ShmImageHeader>();
         unsafe {
-            std::slice::from_raw_parts_mut(
-                self.mapping.ptr.add(offset),
-                self.mapping.len - offset,
-            )
+            std::slice::from_raw_parts_mut(self.mapping.ptr.add(offset), self.mapping.len - offset)
         }
     }
 
@@ -293,7 +311,10 @@ impl ShmSlot {
     pub fn end_write(&self) -> u64 {
         fence(Ordering::SeqCst);
         let seq = self.sequence_atomic().fetch_add(1, Ordering::AcqRel) + 1;
-        debug_assert!(seq % 2 == 0, "end_write without begin_write (sequence {seq})");
+        debug_assert!(
+            seq % 2 == 0,
+            "end_write without begin_write (sequence {seq})"
+        );
         seq
     }
 
@@ -333,7 +354,8 @@ impl ShmSlot {
     }
 
     pub fn set_lease_expiry_unix_ms(&self, expiry_unix_ms: u64) {
-        self.lease_expiry_atomic().store(expiry_unix_ms, Ordering::Release);
+        self.lease_expiry_atomic()
+            .store(expiry_unix_ms, Ordering::Release);
     }
 
     // -- destruction ---------------------------------------------------------
@@ -436,7 +458,10 @@ impl LeaseRegistry {
             slot_id,
             Entry {
                 slot,
-                lease: Some(Lease { slot_id, expiry_unix_ms: expiry }),
+                lease: Some(Lease {
+                    slot_id,
+                    expiry_unix_ms: expiry,
+                }),
                 destroyable: false,
             },
         );
@@ -449,7 +474,10 @@ impl LeaseRegistry {
         match self.entries.get_mut(&slot_id) {
             Some(entry) if entry.lease.is_some() => {
                 let expiry = now_unix_ms.saturating_add(ttl_ms);
-                entry.lease = Some(Lease { slot_id, expiry_unix_ms: expiry });
+                entry.lease = Some(Lease {
+                    slot_id,
+                    expiry_unix_ms: expiry,
+                });
                 entry.slot.set_lease_expiry_unix_ms(expiry);
                 true
             }
@@ -476,7 +504,10 @@ impl LeaseRegistry {
     pub fn sweep_expired(&mut self, now_unix_ms: u64) -> SweepOutcome {
         let mut outcome = SweepOutcome::default();
         for (slot_id, entry) in self.entries.iter_mut() {
-            let expired = entry.lease.map(|l| l.is_expired(now_unix_ms)).unwrap_or(false);
+            let expired = entry
+                .lease
+                .map(|l| l.is_expired(now_unix_ms))
+                .unwrap_or(false);
             if expired {
                 entry.lease = None;
                 entry.slot.set_lease_expiry_unix_ms(0);
@@ -576,7 +607,10 @@ mod tests {
             Err(ShmError::AlreadyExists(_))
         ));
         let missing = unique_slot_name("nope");
-        assert!(matches!(ShmSlot::open(&missing), Err(ShmError::NotFound(_))));
+        assert!(matches!(
+            ShmSlot::open(&missing),
+            Err(ShmError::NotFound(_))
+        ));
         assert!(matches!(
             ShmSlot::create("bad/name", test_header()),
             Err(ShmError::InvalidName(_))

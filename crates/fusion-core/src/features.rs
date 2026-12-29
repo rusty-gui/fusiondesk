@@ -14,7 +14,9 @@ pub enum FeatureState {
     EnabledCold,
     Starting,
     Active,
-    IdleGrace { since: Instant },
+    IdleGrace {
+        since: Instant,
+    },
     Stopping,
 }
 
@@ -31,24 +33,143 @@ pub struct FeatureSpec {
 /// The full feature catalogue (architecture doc §3.1).
 pub const CATALOGUE: &[FeatureSpec] = &[
     spec(feature::CORE_RPC.0, WorkerKind::Core, &[], true, None, 0),
-    spec(feature::CAPTURE_BASIC.0, WorkerKind::Capture, &[], true, Some("Ctrl+Alt+A"), 30),
-    spec(feature::CAPTURE_UI_SNAP.0, WorkerKind::Capture, &[feature::CAPTURE_BASIC.0], true, None, 30),
-    spec(feature::CAPTURE_ANNOTATE.0, WorkerKind::Capture, &[feature::CAPTURE_BASIC.0], true, None, 30),
-    spec(feature::CAPTURE_SCROLL.0, WorkerKind::Media, &[feature::CAPTURE_BASIC.0], false, None, 30),
-    spec(feature::PIN_STATIC.0, WorkerKind::Capture, &[feature::CAPTURE_BASIC.0], true, Some("Ctrl+Alt+T"), 30),
-    spec(feature::PIN_LIVE_WINDOW.0, WorkerKind::Capture, &[feature::PIN_STATIC.0], false, None, 30),
-    spec(feature::PIN_OCR_SELECT.0, WorkerKind::Ocr, &[feature::PIN_STATIC.0, feature::OCR_LOCAL.0], false, None, 90),
+    spec(
+        feature::CAPTURE_BASIC.0,
+        WorkerKind::Capture,
+        &[],
+        true,
+        Some("Ctrl+Alt+A"),
+        30,
+    ),
+    spec(
+        feature::CAPTURE_UI_SNAP.0,
+        WorkerKind::Capture,
+        &[feature::CAPTURE_BASIC.0],
+        true,
+        None,
+        30,
+    ),
+    spec(
+        feature::CAPTURE_ANNOTATE.0,
+        WorkerKind::Capture,
+        &[feature::CAPTURE_BASIC.0],
+        true,
+        None,
+        30,
+    ),
+    spec(
+        feature::CAPTURE_SCROLL.0,
+        WorkerKind::Media,
+        &[feature::CAPTURE_BASIC.0],
+        false,
+        None,
+        30,
+    ),
+    spec(
+        feature::PIN_STATIC.0,
+        WorkerKind::Capture,
+        &[feature::CAPTURE_BASIC.0],
+        true,
+        Some("Ctrl+Alt+T"),
+        30,
+    ),
+    spec(
+        feature::PIN_LIVE_WINDOW.0,
+        WorkerKind::Capture,
+        &[feature::PIN_STATIC.0],
+        false,
+        None,
+        30,
+    ),
+    spec(
+        feature::PIN_OCR_SELECT.0,
+        WorkerKind::Ocr,
+        &[feature::PIN_STATIC.0, feature::OCR_LOCAL.0],
+        false,
+        None,
+        90,
+    ),
     spec(feature::OCR_LOCAL.0, WorkerKind::Ocr, &[], false, None, 90),
-    spec(feature::OCR_QRCODE.0, WorkerKind::Ocr, &[feature::CAPTURE_BASIC.0], false, None, 90),
-    spec(feature::PRIVACY_AUTO_MOSAIC.0, WorkerKind::Ocr, &[feature::CAPTURE_ANNOTATE.0, feature::OCR_LOCAL.0], false, None, 90),
-    spec(feature::PRIVACY_INPAINT.0, WorkerKind::Ocr, &[feature::CAPTURE_ANNOTATE.0], false, None, 90),
-    spec(feature::RECORD_SCREEN.0, WorkerKind::Media, &[feature::CAPTURE_BASIC.0], false, None, 30),
-    spec(feature::TRANSLATE_SELECTION.0, WorkerKind::Plugin, &[], true, Some("Alt+D"), 45),
-    spec(feature::TRANSLATE_CLIPBOARD.0, WorkerKind::Core, &[feature::TRANSLATE_SELECTION.0], false, None, 0),
-    spec(feature::TRANSLATE_SCREENSHOT.0, WorkerKind::Plugin, &[feature::CAPTURE_BASIC.0, feature::TRANSLATE_SELECTION.0], true, Some("Alt+S"), 45),
-    spec(feature::TRANSLATE_TTS.0, WorkerKind::Plugin, &[feature::TRANSLATE_SELECTION.0], false, None, 45),
-    spec(feature::TRANSLATE_VOCAB.0, WorkerKind::Plugin, &[feature::TRANSLATE_SELECTION.0], false, None, 45),
-    spec(feature::PLUGIN_POTEXT.0, WorkerKind::Plugin, &[], true, None, 45),
+    spec(
+        feature::OCR_QRCODE.0,
+        WorkerKind::Ocr,
+        &[feature::CAPTURE_BASIC.0],
+        false,
+        None,
+        90,
+    ),
+    spec(
+        feature::PRIVACY_AUTO_MOSAIC.0,
+        WorkerKind::Ocr,
+        &[feature::CAPTURE_ANNOTATE.0, feature::OCR_LOCAL.0],
+        false,
+        None,
+        90,
+    ),
+    spec(
+        feature::PRIVACY_INPAINT.0,
+        WorkerKind::Ocr,
+        &[feature::CAPTURE_ANNOTATE.0],
+        false,
+        None,
+        90,
+    ),
+    spec(
+        feature::RECORD_SCREEN.0,
+        WorkerKind::Media,
+        &[feature::CAPTURE_BASIC.0],
+        false,
+        None,
+        30,
+    ),
+    spec(
+        feature::TRANSLATE_SELECTION.0,
+        WorkerKind::Plugin,
+        &[],
+        true,
+        Some("Alt+D"),
+        45,
+    ),
+    spec(
+        feature::TRANSLATE_CLIPBOARD.0,
+        WorkerKind::Core,
+        &[feature::TRANSLATE_SELECTION.0],
+        false,
+        None,
+        0,
+    ),
+    spec(
+        feature::TRANSLATE_SCREENSHOT.0,
+        WorkerKind::Plugin,
+        &[feature::CAPTURE_BASIC.0, feature::TRANSLATE_SELECTION.0],
+        true,
+        Some("Alt+S"),
+        45,
+    ),
+    spec(
+        feature::TRANSLATE_TTS.0,
+        WorkerKind::Plugin,
+        &[feature::TRANSLATE_SELECTION.0],
+        false,
+        None,
+        45,
+    ),
+    spec(
+        feature::TRANSLATE_VOCAB.0,
+        WorkerKind::Plugin,
+        &[feature::TRANSLATE_SELECTION.0],
+        false,
+        None,
+        45,
+    ),
+    spec(
+        feature::PLUGIN_POTEXT.0,
+        WorkerKind::Plugin,
+        &[],
+        true,
+        None,
+        45,
+    ),
 ];
 
 const fn spec(
@@ -59,7 +180,14 @@ const fn spec(
     default_hotkey: Option<&'static str>,
     idle_ttl_secs: u64,
 ) -> FeatureSpec {
-    FeatureSpec { id, worker, deps, default_enabled, default_hotkey, idle_ttl_secs }
+    FeatureSpec {
+        id,
+        worker,
+        deps,
+        default_enabled,
+        default_hotkey,
+        idle_ttl_secs,
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -87,11 +215,21 @@ pub struct FeaturesFile {
     pub media_idle_unload_secs: u64,
     pub features: HashMap<String, FeatureConfig>,
 }
-fn default_preset() -> String { "full".into() }
-fn default_profile() -> String { "balanced".into() }
-fn default_ui_ttl() -> u64 { 45 }
-fn default_ocr_ttl() -> u64 { 90 }
-fn default_media_ttl() -> u64 { 30 }
+fn default_preset() -> String {
+    "full".into()
+}
+fn default_profile() -> String {
+    "balanced".into()
+}
+fn default_ui_ttl() -> u64 {
+    45
+}
+fn default_ocr_ttl() -> u64 {
+    90
+}
+fn default_media_ttl() -> u64 {
+    30
+}
 
 impl Default for FeaturesFile {
     fn default() -> Self {
@@ -157,7 +295,10 @@ impl std::fmt::Display for FeatureError {
         match self {
             FeatureError::Unknown(id) => write!(f, "unknown feature: {id}"),
             FeatureError::Disabled(id) => write!(f, "feature {id} is disabled by user"),
-            FeatureError::MissingDependency { feature, dependency } => {
+            FeatureError::MissingDependency {
+                feature,
+                dependency,
+            } => {
                 write!(f, "feature {feature} requires {dependency}")
             }
         }
@@ -175,19 +316,30 @@ impl FeatureManager {
         let entries = CATALOGUE
             .iter()
             .map(|s| {
-                let enabled = cfg.features.get(s.id).map(|c| c.enabled).unwrap_or(s.default_enabled);
+                let enabled = cfg
+                    .features
+                    .get(s.id)
+                    .map(|c| c.enabled)
+                    .unwrap_or(s.default_enabled);
                 (
                     s.id,
                     FeatureEntry {
                         spec: s,
-                        state: if enabled { FeatureState::EnabledCold } else { FeatureState::Disabled },
+                        state: if enabled {
+                            FeatureState::EnabledCold
+                        } else {
+                            FeatureState::Disabled
+                        },
                         active_jobs: HashSet::new(),
                         pin_count: 0,
                     },
                 )
             })
             .collect();
-        Self { entries, worker_pids: HashMap::new() }
+        Self {
+            entries,
+            worker_pids: HashMap::new(),
+        }
     }
 
     pub fn state(&self, id: &str) -> Option<FeatureState> {
@@ -293,7 +445,9 @@ impl FeatureManager {
                 out.push(*worker);
                 continue;
             }
-            let busy = related.iter().any(|e| !e.active_jobs.is_empty() || e.pin_count > 0);
+            let busy = related
+                .iter()
+                .any(|e| !e.active_jobs.is_empty() || e.pin_count > 0);
             if busy {
                 continue;
             }
@@ -346,10 +500,19 @@ mod tests {
     #[test]
     fn enable_pulls_in_dependencies() {
         let mut m = manager();
-        assert_eq!(m.state(feature::PIN_OCR_SELECT.0), Some(FeatureState::Disabled));
+        assert_eq!(
+            m.state(feature::PIN_OCR_SELECT.0),
+            Some(FeatureState::Disabled)
+        );
         m.enable(feature::PIN_OCR_SELECT.0).unwrap();
-        assert_eq!(m.state(feature::OCR_LOCAL.0), Some(FeatureState::EnabledCold));
-        assert_eq!(m.state(feature::PIN_STATIC.0), Some(FeatureState::EnabledCold));
+        assert_eq!(
+            m.state(feature::OCR_LOCAL.0),
+            Some(FeatureState::EnabledCold)
+        );
+        assert_eq!(
+            m.state(feature::PIN_STATIC.0),
+            Some(FeatureState::EnabledCold)
+        );
     }
 
     #[test]
@@ -359,7 +522,10 @@ mod tests {
         let off = m.disable(feature::OCR_LOCAL.0).unwrap();
         assert!(off.contains(&feature::OCR_LOCAL.0));
         assert!(off.contains(&feature::PIN_OCR_SELECT.0));
-        assert_eq!(m.state(feature::PIN_OCR_SELECT.0), Some(FeatureState::Disabled));
+        assert_eq!(
+            m.state(feature::PIN_OCR_SELECT.0),
+            Some(FeatureState::Disabled)
+        );
     }
 
     #[test]
@@ -369,7 +535,10 @@ mod tests {
             m.ensure_ready(feature::RECORD_SCREEN.0),
             Err(FeatureError::Disabled(_))
         ));
-        assert_eq!(m.ensure_ready(feature::CAPTURE_BASIC.0).unwrap(), WorkerKind::Capture);
+        assert_eq!(
+            m.ensure_ready(feature::CAPTURE_BASIC.0).unwrap(),
+            WorkerKind::Capture
+        );
     }
 
     #[test]
@@ -388,7 +557,9 @@ mod tests {
         );
         // An open pin holds the worker open past TTL.
         m.entries.get_mut(feature::PIN_STATIC.0).unwrap().pin_count = 1;
-        assert!(m.reapable_workers(t0 + Duration::from_secs(3600)).is_empty());
+        assert!(m
+            .reapable_workers(t0 + Duration::from_secs(3600))
+            .is_empty());
     }
 
     #[test]

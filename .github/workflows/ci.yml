@@ -20,6 +20,9 @@ jobs:
         run: cargo test --workspace
       - name: cargo build (release)
         run: cargo build --workspace --release
+      - name: check webview host (windows only)
+        if: runner.os == 'Windows'
+        run: cargo check -p fusion-core --features webview
       - name: smoke test core RPC
         shell: bash
         run: |
@@ -32,6 +35,8 @@ jobs:
           echo
           curl -sf http://127.0.0.1:60828/feature/list | head -c 400
           echo
+          printf '{"cmd":"services"}\n{"cmd":"shutdown"}\n' | "$BIN" --role=plugin
+          echo
           kill $PID || true
 
   release:
@@ -43,7 +48,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo build --workspace --release
+      - run: cargo build --workspace --release --features fusion-core/webview
       - uses: softprops/action-gh-release@v2
         with:
           files: target/release/fusion-core.exe

@@ -51,7 +51,12 @@ impl FrameBuffer {
                 pixels.len()
             ));
         }
-        Ok(Self { width, height, stride, pixels })
+        Ok(Self {
+            width,
+            height,
+            stride,
+            pixels,
+        })
     }
 
     pub fn is_empty(&self) -> bool {
@@ -135,8 +140,7 @@ impl FrameBuffer {
         for row in 0..r.height as usize {
             let src = (r.y as usize + row) * self.stride + r.x as usize * 4;
             let dst = row * out.stride;
-            out.pixels[dst..dst + row_bytes]
-                .copy_from_slice(&self.pixels[src..src + row_bytes]);
+            out.pixels[dst..dst + row_bytes].copy_from_slice(&self.pixels[src..src + row_bytes]);
         }
         out
     }

@@ -143,12 +143,7 @@ impl PinState {
     // -- double-click to close -------------------------------------------
 
     /// Pure double-click predicate (also used directly by tests/tools).
-    pub fn is_double_click(
-        prev_ms: u64,
-        prev_pos: FPoint,
-        now_ms: u64,
-        pos: FPoint,
-    ) -> bool {
+    pub fn is_double_click(prev_ms: u64, prev_pos: FPoint, now_ms: u64, pos: FPoint) -> bool {
         now_ms >= prev_ms
             && now_ms - prev_ms < DOUBLE_CLICK_MAX_MS
             && prev_pos.distance_to(pos) <= DOUBLE_CLICK_MAX_DIST
@@ -274,11 +269,21 @@ mod tests {
     fn double_click_timing_and_distance() {
         let a = FPoint::new(200.0, 200.0);
         assert!(PinState::is_double_click(1000, a, 1300, a));
-        assert!(PinState::is_double_click(1000, a, 1399, FPoint::new(204.0, 203.0)));
+        assert!(PinState::is_double_click(
+            1000,
+            a,
+            1399,
+            FPoint::new(204.0, 203.0)
+        ));
         // Exactly 400ms is not "< 400ms".
         assert!(!PinState::is_double_click(1000, a, 1400, a));
         // Too far apart.
-        assert!(!PinState::is_double_click(1000, a, 1100, FPoint::new(220.0, 200.0)));
+        assert!(!PinState::is_double_click(
+            1000,
+            a,
+            1100,
+            FPoint::new(220.0, 200.0)
+        ));
         // Clock going backwards never counts.
         assert!(!PinState::is_double_click(1000, a, 900, a));
     }

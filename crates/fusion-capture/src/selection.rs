@@ -55,7 +55,12 @@ pub struct Rect {
 
 impl Rect {
     pub const fn new(x: i32, y: i32, width: i32, height: i32) -> Self {
-        Self { x, y, width, height }
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
     }
 
     /// Normalized rect spanning two drag corners, whatever direction the
@@ -72,8 +77,16 @@ impl Rect {
     /// Same area with non-negative size (fixes a directly-built rect).
     pub fn normalized(self) -> Self {
         Self {
-            x: if self.width < 0 { self.x + self.width } else { self.x },
-            y: if self.height < 0 { self.y + self.height } else { self.y },
+            x: if self.width < 0 {
+                self.x + self.width
+            } else {
+                self.x
+            },
+            y: if self.height < 0 {
+                self.y + self.height
+            } else {
+                self.y
+            },
             width: self.width.abs(),
             height: self.height.abs(),
         }
@@ -199,7 +212,10 @@ pub enum MouseButton {
 pub enum SelectionState {
     #[default]
     Idle,
-    Dragging { anchor: Point, current: Point },
+    Dragging {
+        anchor: Point,
+        current: Point,
+    },
     Selected(Rect),
 }
 
@@ -209,7 +225,10 @@ impl SelectionState {
             MouseButton::Right => self.cancel(),
             MouseButton::Left => {
                 let p = Rect::clamp_point(bounds, p);
-                *self = SelectionState::Dragging { anchor: p, current: p };
+                *self = SelectionState::Dragging {
+                    anchor: p,
+                    current: p,
+                };
             }
             MouseButton::Middle => {}
         }
@@ -224,8 +243,7 @@ impl SelectionState {
     /// Finish a drag. Returns the final rect when one was selected.
     pub fn mouse_up(&mut self, p: Point, bounds: Rect) -> Option<Rect> {
         if let SelectionState::Dragging { anchor, .. } = *self {
-            let rect = Rect::from_points(anchor, Rect::clamp_point(bounds, p))
-                .clamp_to(bounds);
+            let rect = Rect::from_points(anchor, Rect::clamp_point(bounds, p)).clamp_to(bounds);
             if rect.is_empty() {
                 *self = SelectionState::Idle;
                 None
@@ -278,12 +296,18 @@ fn sane_scale(scale: f32) -> f32 {
 
 pub fn logical_to_physical_point(p: Point, scale: f32) -> Point {
     let s = sane_scale(scale);
-    Point::new((p.x as f32 * s).round() as i32, (p.y as f32 * s).round() as i32)
+    Point::new(
+        (p.x as f32 * s).round() as i32,
+        (p.y as f32 * s).round() as i32,
+    )
 }
 
 pub fn physical_to_logical_point(p: Point, scale: f32) -> Point {
     let s = sane_scale(scale);
-    Point::new((p.x as f32 / s).round() as i32, (p.y as f32 / s).round() as i32)
+    Point::new(
+        (p.x as f32 / s).round() as i32,
+        (p.y as f32 / s).round() as i32,
+    )
 }
 
 /// Convert by edges (not origin+size) so adjacent logical rects stay
@@ -311,7 +335,10 @@ pub struct Monitor {
 
 impl Monitor {
     pub fn new(bounds: Rect, scale: f32) -> Self {
-        Self { bounds, scale: sane_scale(scale) }
+        Self {
+            bounds,
+            scale: sane_scale(scale),
+        }
     }
 }
 
@@ -456,7 +483,10 @@ mod tests {
             let physical = logical_to_physical_point(logical, scale);
             assert_eq!(
                 physical,
-                Point::new((800.0 * scale).round() as i32, (600.0 * scale).round() as i32)
+                Point::new(
+                    (800.0 * scale).round() as i32,
+                    (600.0 * scale).round() as i32
+                )
             );
             assert_eq!(physical_to_logical_point(physical, scale), logical);
         }
@@ -466,8 +496,14 @@ mod tests {
             Point::new(-1920, -150)
         );
         // Bogus scale falls back to 1.0 instead of producing garbage.
-        assert_eq!(logical_to_physical_point(Point::new(7, 9), 0.0), Point::new(7, 9));
-        assert_eq!(physical_to_logical_point(Point::new(7, 9), f32::NAN), Point::new(7, 9));
+        assert_eq!(
+            logical_to_physical_point(Point::new(7, 9), 0.0),
+            Point::new(7, 9)
+        );
+        assert_eq!(
+            physical_to_logical_point(Point::new(7, 9), f32::NAN),
+            Point::new(7, 9)
+        );
     }
 
     #[test]

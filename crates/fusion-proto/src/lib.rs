@@ -281,14 +281,26 @@ pub struct MaterialSpec {
     #[serde(default = "default_pin_corner")]
     pub pin_corner_radius: u32,
 }
-fn default_material_mode() -> String { "acrylic".into() }
-fn default_blur() -> u32 { 24 }
-fn default_corner() -> u32 { 12 }
-fn default_pin_corner() -> u32 { 8 }
+fn default_material_mode() -> String {
+    "acrylic".into()
+}
+fn default_blur() -> u32 {
+    24
+}
+fn default_corner() -> u32 {
+    12
+}
+fn default_pin_corner() -> u32 {
+    8
+}
 impl Default for MaterialSpec {
     fn default() -> Self {
-        Self { mode: default_material_mode(), blur_radius: default_blur(),
-               corner_radius: default_corner(), pin_corner_radius: default_pin_corner() }
+        Self {
+            mode: default_material_mode(),
+            blur_radius: default_blur(),
+            corner_radius: default_corner(),
+            pin_corner_radius: default_pin_corner(),
+        }
     }
 }
 
@@ -305,16 +317,30 @@ pub struct CaptureStyle {
     #[serde(default = "default_toolbar_bg")]
     pub toolbar_bg: String,
 }
-fn default_mask() -> String { "#00000080".into() }
-fn default_sel_border() -> String { "#3B82F6".into() }
-fn default_sel_width() -> f32 { 2.0 }
-fn default_handle_fill() -> String { "#FFFFFF".into() }
-fn default_toolbar_bg() -> String { "#18181BE8".into() }
+fn default_mask() -> String {
+    "#00000080".into()
+}
+fn default_sel_border() -> String {
+    "#3B82F6".into()
+}
+fn default_sel_width() -> f32 {
+    2.0
+}
+fn default_handle_fill() -> String {
+    "#FFFFFF".into()
+}
+fn default_toolbar_bg() -> String {
+    "#18181BE8".into()
+}
 impl Default for CaptureStyle {
     fn default() -> Self {
-        Self { mask_color: default_mask(), selection_border_color: default_sel_border(),
-               selection_border_width: default_sel_width(), handle_fill: default_handle_fill(),
-               toolbar_bg: default_toolbar_bg() }
+        Self {
+            mask_color: default_mask(),
+            selection_border_color: default_sel_border(),
+            selection_border_width: default_sel_width(),
+            handle_fill: default_handle_fill(),
+            toolbar_bg: default_toolbar_bg(),
+        }
     }
 }
 
@@ -327,13 +353,22 @@ pub struct TypographySpec {
     #[serde(default = "default_line_height")]
     pub line_height: f32,
 }
-fn default_font() -> String { "Inter, \"PingFang SC\", \"Microsoft YaHei UI\", sans-serif".into() }
-fn default_font_size() -> u32 { 14 }
-fn default_line_height() -> f32 { 1.6 }
+fn default_font() -> String {
+    "Inter, \"PingFang SC\", \"Microsoft YaHei UI\", sans-serif".into()
+}
+fn default_font_size() -> u32 {
+    14
+}
+fn default_line_height() -> f32 {
+    1.6
+}
 impl Default for TypographySpec {
     fn default() -> Self {
-        Self { font_family: default_font(), base_font_size: default_font_size(),
-               line_height: default_line_height() }
+        Self {
+            font_family: default_font(),
+            base_font_size: default_font_size(),
+            line_height: default_line_height(),
+        }
     }
 }
 
@@ -353,15 +388,24 @@ mod tests {
 
     #[test]
     fn ipc_header_rejects_garbage() {
-        assert!(matches!(IpcHeader::from_bytes(&[0u8; 10]), Err(ProtoError::ShortFrame(10))));
-        assert!(matches!(IpcHeader::from_bytes(&[0u8; 32]), Err(ProtoError::BadMagic(0))));
+        assert!(matches!(
+            IpcHeader::from_bytes(&[0u8; 10]),
+            Err(ProtoError::ShortFrame(10))
+        ));
+        assert!(matches!(
+            IpcHeader::from_bytes(&[0u8; 32]),
+            Err(ProtoError::BadMagic(0))
+        ));
     }
 
     #[test]
     fn shm_slot_len_4k_bgra() {
         let h = ShmImageHeader::new(3840, 2160, PixelFormat::Bgra8);
         assert_eq!(h.stride, 3840 * 4);
-        assert_eq!(h.slot_len(), std::mem::size_of::<ShmImageHeader>() + 3840 * 4 * 2160);
+        assert_eq!(
+            h.slot_len(),
+            std::mem::size_of::<ShmImageHeader>() + 3840 * 4 * 2160
+        );
     }
 
     #[test]
@@ -375,13 +419,22 @@ mod tests {
         assert_eq!(std::mem::size_of::<ShmImageHeader>(), 48);
         assert_eq!(std::mem::align_of::<ShmImageHeader>(), 8);
         assert_eq!(std::mem::offset_of!(ShmImageHeader, sequence), 32);
-        assert_eq!(std::mem::offset_of!(ShmImageHeader, lease_expiry_unix_ms), 40);
+        assert_eq!(
+            std::mem::offset_of!(ShmImageHeader, lease_expiry_unix_ms),
+            40
+        );
     }
 
     #[test]
     fn worker_role_round_trip() {
-        for w in [WorkerKind::Core, WorkerKind::Capture, WorkerKind::Ocr,
-                  WorkerKind::Media, WorkerKind::Plugin, WorkerKind::Ui] {
+        for w in [
+            WorkerKind::Core,
+            WorkerKind::Capture,
+            WorkerKind::Ocr,
+            WorkerKind::Media,
+            WorkerKind::Plugin,
+            WorkerKind::Ui,
+        ] {
             assert_eq!(WorkerKind::from_role_arg(w.role_arg()), Some(w));
         }
         assert_eq!(WorkerKind::from_role_arg("nope"), None);

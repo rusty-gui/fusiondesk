@@ -24,7 +24,10 @@ impl std::fmt::Display for ThemeError {
         match self {
             ThemeError::Parse(e) => write!(f, "tokens.json parse error: {e}"),
             ThemeError::InvalidColor { key, value } => {
-                write!(f, "invalid color for {key}: {value:?} (want #RRGGBB or #RRGGBBAA)")
+                write!(
+                    f,
+                    "invalid color for {key}: {value:?} (want #RRGGBB or #RRGGBBAA)"
+                )
             }
             ThemeError::OutOfRange { field, value } => {
                 write!(f, "token {field} out of range: {value}")
@@ -39,25 +42,37 @@ impl std::error::Error for ThemeError {}
 /// tokens.json can never produce a broken UI.
 pub fn default_dark() -> ThemeTokens {
     let palette: BTreeMap<String, String> = [
-        ("accent", "#3B82F6"), ("accentHover", "#2563EB"),
-        ("bgWindow", "#18181BE6"), ("bgSurface", "#27272ACC"),
-        ("bgElevated", "#3F3F46FF"), ("border", "#FFFFFF1F"),
-        ("textPrimary", "#F4F4F5"), ("textSecondary", "#A1A1AA"),
-        ("textMuted", "#71717A"), ("success", "#22C55E"),
-        ("warning", "#F59E0B"), ("danger", "#EF4444"),
+        ("accent", "#3B82F6"),
+        ("accentHover", "#2563EB"),
+        ("bgWindow", "#18181BE6"),
+        ("bgSurface", "#27272ACC"),
+        ("bgElevated", "#3F3F46FF"),
+        ("border", "#FFFFFF1F"),
+        ("textPrimary", "#F4F4F5"),
+        ("textSecondary", "#A1A1AA"),
+        ("textMuted", "#71717A"),
+        ("success", "#22C55E"),
+        ("warning", "#F59E0B"),
+        ("danger", "#EF4444"),
     ]
     .iter()
     .map(|(k, v)| (k.to_string(), v.to_string()))
     .collect();
-    ThemeTokens { palette, ..Default::default() }
+    ThemeTokens {
+        palette,
+        ..Default::default()
+    }
 }
 
 pub fn default_light() -> ThemeTokens {
     let mut t = default_dark();
     for (k, v) in [
-        ("bgWindow", "#FFFFFFE6"), ("bgSurface", "#F4F4F5CC"),
-        ("bgElevated", "#FFFFFFFF"), ("border", "#0000001F"),
-        ("textPrimary", "#18181B"), ("textSecondary", "#52525B"),
+        ("bgWindow", "#FFFFFFE6"),
+        ("bgSurface", "#F4F4F5CC"),
+        ("bgElevated", "#FFFFFFFF"),
+        ("border", "#0000001F"),
+        ("textPrimary", "#18181B"),
+        ("textSecondary", "#52525B"),
         ("textMuted", "#A1A1AA"),
     ] {
         t.palette.insert(k.into(), v.into());
@@ -73,7 +88,11 @@ pub fn load_tokens(json: &str, dark: bool) -> Result<ThemeTokens, ThemeError> {
     }
     let parsed: ThemeTokens =
         serde_json::from_str(json).map_err(|e| ThemeError::Parse(e.to_string()))?;
-    let mut merged = if dark { default_dark() } else { default_light() };
+    let mut merged = if dark {
+        default_dark()
+    } else {
+        default_light()
+    };
     for (k, v) in parsed.palette {
         merged.palette.insert(k, v);
     }
@@ -87,24 +106,39 @@ pub fn load_tokens(json: &str, dark: bool) -> Result<ThemeTokens, ThemeError> {
 pub fn validate(t: &ThemeTokens) -> Result<(), ThemeError> {
     for (k, v) in &t.palette {
         if !is_safe_color(v) {
-            return Err(ThemeError::InvalidColor { key: k.clone(), value: v.clone() });
+            return Err(ThemeError::InvalidColor {
+                key: k.clone(),
+                value: v.clone(),
+            });
         }
     }
     for (k, v) in [
         ("capture.maskColor", &t.capture.mask_color),
-        ("capture.selectionBorderColor", &t.capture.selection_border_color),
+        (
+            "capture.selectionBorderColor",
+            &t.capture.selection_border_color,
+        ),
         ("capture.handleFill", &t.capture.handle_fill),
         ("capture.toolbarBg", &t.capture.toolbar_bg),
     ] {
         if !is_safe_color(v) {
-            return Err(ThemeError::InvalidColor { key: k.into(), value: v.clone() });
+            return Err(ThemeError::InvalidColor {
+                key: k.into(),
+                value: v.clone(),
+            });
         }
     }
     if t.material.blur_radius > 64 {
-        return Err(ThemeError::OutOfRange { field: "material.blurRadius", value: t.material.blur_radius as f64 });
+        return Err(ThemeError::OutOfRange {
+            field: "material.blurRadius",
+            value: t.material.blur_radius as f64,
+        });
     }
     if t.material.corner_radius > 32 || t.material.pin_corner_radius > 32 {
-        return Err(ThemeError::OutOfRange { field: "material.cornerRadius", value: t.material.corner_radius as f64 });
+        return Err(ThemeError::OutOfRange {
+            field: "material.cornerRadius",
+            value: t.material.corner_radius as f64,
+        });
     }
     if !(0.5..=8.0).contains(&t.capture.selection_border_width) {
         return Err(ThemeError::OutOfRange {
@@ -133,8 +167,17 @@ pub fn parse_rgba(s: &str) -> Option<[f32; 4]> {
         return None;
     }
     let h = &s[1..];
-    let byte = |i: usize| u8::from_str_radix(&h[i..i + 2], 16).ok().map(|v| v as f32 / 255.0);
-    Some([byte(0)?, byte(2)?, byte(4)?, if h.len() == 8 { byte(6)? } else { 1.0 }])
+    let byte = |i: usize| {
+        u8::from_str_radix(&h[i..i + 2], 16)
+            .ok()
+            .map(|v| v as f32 / 255.0)
+    };
+    Some([
+        byte(0)?,
+        byte(2)?,
+        byte(4)?,
+        if h.len() == 8 { byte(6)? } else { 1.0 },
+    ])
 }
 
 fn camel_to_kebab(s: &str) -> String {
@@ -151,7 +194,9 @@ fn camel_to_kebab(s: &str) -> String {
 }
 
 fn sanitize_font(s: &str) -> String {
-    s.chars().filter(|c| !matches!(c, ';' | '{' | '}' | '<' | '>')).collect()
+    s.chars()
+        .filter(|c| !matches!(c, ';' | '{' | '}' | '<' | '>'))
+        .collect()
 }
 
 /// Flatten tokens to CSS custom properties for the WebView UI.
@@ -163,10 +208,22 @@ pub fn tokens_to_css_vars(t: &ThemeTokens) -> String {
             css.push_str(&format!("  --color-{}: {};\n", camel_to_kebab(k), v));
         }
     }
-    css.push_str(&format!("  --radius-window: {}px;\n", t.material.corner_radius));
-    css.push_str(&format!("  --radius-pin: {}px;\n", t.material.pin_corner_radius));
-    css.push_str(&format!("  --font-sans: {};\n", sanitize_font(&t.typography.font_family)));
-    css.push_str(&format!("  --font-size-base: {}px;\n", t.typography.base_font_size));
+    css.push_str(&format!(
+        "  --radius-window: {}px;\n",
+        t.material.corner_radius
+    ));
+    css.push_str(&format!(
+        "  --radius-pin: {}px;\n",
+        t.material.pin_corner_radius
+    ));
+    css.push_str(&format!(
+        "  --font-sans: {};\n",
+        sanitize_font(&t.typography.font_family)
+    ));
+    css.push_str(&format!(
+        "  --font-size-base: {}px;\n",
+        t.typography.base_font_size
+    ));
     css.push_str(&format!("  --line-height: {};\n", t.typography.line_height));
     css.push_str("}\n");
     css
@@ -178,8 +235,10 @@ pub fn sanitize_custom_css(css: &str) -> String {
     css.lines()
         .filter(|line| {
             let l = line.to_ascii_lowercase();
-            !(l.contains("url(http") || l.contains("@import")
-                || l.contains("expression(") || l.contains("javascript:"))
+            !(l.contains("url(http")
+                || l.contains("@import")
+                || l.contains("expression(")
+                || l.contains("javascript:"))
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -189,7 +248,13 @@ pub fn sanitize_custom_css(css: &str) -> String {
 /// below 4.5:1 so community skins can't make text unreadable.
 pub fn contrast_ratio(a: &str, b: &str) -> Option<f32> {
     fn lum(c: [f32; 4]) -> f32 {
-        let f = |v: f32| if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+        let f = |v: f32| {
+            if v <= 0.03928 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
         0.2126 * f(c[0]) + 0.7152 * f(c[1]) + 0.0722 * f(c[2])
     }
     let (la, lb) = (lum(parse_rgba(a)?), lum(parse_rgba(b)?));
@@ -242,7 +307,10 @@ pub struct ThemeRenderCache {
 const FALLBACK_RGBA: [f32; 4] = [1.0, 0.0, 1.0, 1.0];
 
 fn palette_rgba(t: &ThemeTokens, key: &str) -> [f32; 4] {
-    t.palette.get(key).and_then(|v| parse_rgba(v)).unwrap_or(FALLBACK_RGBA)
+    t.palette
+        .get(key)
+        .and_then(|v| parse_rgba(v))
+        .unwrap_or(FALLBACK_RGBA)
 }
 
 fn capture_rgba(value: &str) -> [f32; 4] {

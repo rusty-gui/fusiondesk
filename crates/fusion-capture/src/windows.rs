@@ -92,7 +92,15 @@ mod gdi {
             }
             let old = SelectObject(mem_dc, bmp);
             let ok = BitBlt(
-                mem_dc, 0, 0, rect.width, rect.height, screen_dc, rect.x, rect.y, SRCCOPY,
+                mem_dc,
+                0,
+                0,
+                rect.width,
+                rect.height,
+                screen_dc,
+                rect.x,
+                rect.y,
+                SRCCOPY,
             );
             if ok == 0 {
                 SelectObject(mem_dc, old);
@@ -127,22 +135,24 @@ mod gdi {
             DeleteDC(mem_dc);
             ReleaseDC(std::ptr::null_mut(), screen_dc);
             if lines != rect.height {
-                return Err(format!("GetDIBits returned {lines} of {} lines", rect.height));
+                return Err(format!(
+                    "GetDIBits returned {lines} of {} lines",
+                    rect.height
+                ));
             }
             // GDI leaves alpha undefined; force opaque.
             for px in pixels.chunks_exact_mut(4) {
                 px[3] = 0xFF;
             }
-            let frame = FrameBuffer::from_pixels(
-                rect.width as u32,
-                rect.height as u32,
-                stride,
-                pixels,
-            )
-            .map_err(|e| e.to_string())?;
+            let frame =
+                FrameBuffer::from_pixels(rect.width as u32, rect.height as u32, stride, pixels)
+                    .map_err(|e| e.to_string())?;
             Ok(CapturedFrame {
                 frame,
-                origin: Point { x: rect.x, y: rect.y },
+                origin: Point {
+                    x: rect.x,
+                    y: rect.y,
+                },
                 source: CaptureSource::Gdi,
             })
         }
@@ -163,9 +173,7 @@ mod dxgi {
         D3D11CreateDevice, ID3D11Texture2D, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ,
         D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
     };
-    use windows::Win32::Graphics::Dxgi::Common::{
-        DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
-    };
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
     use windows::Win32::Graphics::Dxgi::{IDXGIDevice, IDXGIOutput1, IDXGIResource};
 
     pub fn capture_primary() -> Result<CapturedFrame, String> {
@@ -242,7 +250,10 @@ mod dxgi {
             MipLevels: 1,
             ArraySize: 1,
             Format: desc.Format,
-            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
             Usage: D3D11_USAGE_STAGING,
             BindFlags: 0,
             CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
@@ -332,7 +343,13 @@ pub fn run_capture_flow() -> Result<Option<Rect>, String> {
             let crop = state.captured.frame.crop(local);
             drop(guard);
             if !crop.is_empty() {
-                pin_window::open(crop, FPoint { x: rect.x as f32, y: rect.y as f32 })?;
+                pin_window::open(
+                    crop,
+                    FPoint {
+                        x: rect.x as f32,
+                        y: rect.y as f32,
+                    },
+                )?;
             }
         }
     }
@@ -350,12 +367,14 @@ mod overlay {
         TRANSPARENT,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, VK_ESCAPE, VK_RETURN};
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+        ReleaseCapture, SetCapture, VK_ESCAPE, VK_RETURN,
+    };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
-        GetMessageW, PostQuitMessage, RegisterClassW, ShowWindow, TranslateMessage,
-        IDC_CROSS, LoadCursorW, MSG, SW_SHOW, WNDCLASSW, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN,
-        WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+        GetMessageW, LoadCursorW, PostQuitMessage, RegisterClassW, ShowWindow, TranslateMessage,
+        IDC_CROSS, MSG, SW_SHOW, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
         WS_EX_TOPMOST, WS_POPUP,
     };
 
@@ -598,16 +617,16 @@ mod pin_window {
     use crate::image::FrameBuffer;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
-        BeginPaint, EndPaint, InvalidateRect, StretchDIBits, BITMAPINFO, BITMAPINFOHEADER,
-        BI_RGB, DIB_RGB_COLORS, PAINTSTRUCT, SRCCOPY,
+        BeginPaint, EndPaint, InvalidateRect, StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+        DIB_RGB_COLORS, PAINTSTRUCT, SRCCOPY,
     };
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
         GetMessageW, MoveWindow, PostQuitMessage, RegisterClassW, SetLayeredWindowAttributes,
-        ShowWindow, TranslateMessage, LWA_ALPHA, MSG, SW_SHOW, WNDCLASSW, WM_DESTROY,
-        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WS_EX_LAYERED,
+        ShowWindow, TranslateMessage, LWA_ALPHA, MSG, SW_SHOW, WM_DESTROY, WM_LBUTTONDOWN,
+        WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WNDCLASSW, WS_EX_LAYERED,
         WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     };
 
@@ -621,7 +640,10 @@ mod pin_window {
     fn cursor() -> FPoint {
         let mut pt: POINT = unsafe { std::mem::zeroed() };
         unsafe { GetCursorPos(&mut pt) };
-        FPoint { x: pt.x as f32, y: pt.y as f32 }
+        FPoint {
+            x: pt.x as f32,
+            y: pt.y as f32,
+        }
     }
 
     extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -652,8 +674,7 @@ mod pin_window {
                         let c = cursor();
                         let mut pos = None;
                         if let Ok(mut pins) = PINS.lock() {
-                            if let Some((_, s)) =
-                                pins.iter_mut().find(|(h, _)| *h == hwnd as isize)
+                            if let Some((_, s)) = pins.iter_mut().find(|(h, _)| *h == hwnd as isize)
                             {
                                 s.pin.drag_to(c);
                                 pos = Some((s.pin.pos, s.pin.display_size()));
@@ -809,7 +830,9 @@ pub fn copy_to_clipboard(frame: &FrameBuffer) -> Result<(), String> {
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
     };
-    use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    use windows_sys::Win32::System::Memory::{
+        GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
+    };
     const CF_DIB: u32 = 8;
     let bmp = frame.to_bmp_bytes();
     if bmp.len() < 14 {

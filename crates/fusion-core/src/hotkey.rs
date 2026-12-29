@@ -89,7 +89,10 @@ mod tests {
     fn parses_catalogue_chords() {
         assert_eq!(
             parse_chord("Ctrl+Alt+A").unwrap(),
-            Chord { modifiers: MOD_CONTROL | MOD_ALT, vk: 'A' as u32 }
+            Chord {
+                modifiers: MOD_CONTROL | MOD_ALT,
+                vk: 'A' as u32
+            }
         );
         assert_eq!(parse_chord("Alt+D").unwrap().vk, 'D' as u32);
         assert_eq!(parse_chord("Alt+S").unwrap().modifiers, MOD_ALT);

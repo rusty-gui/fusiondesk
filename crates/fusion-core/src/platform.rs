@@ -138,7 +138,8 @@ impl Hotkeys for HotkeyRegistry {
         {
             return Err(format!("hotkey {chord} already bound"));
         }
-        self.bindings.insert(feature_id.to_string(), chord.to_string());
+        self.bindings
+            .insert(feature_id.to_string(), chord.to_string());
         Ok(())
     }
     fn unregister(&mut self, feature_id: &str) {
@@ -208,8 +209,7 @@ pub mod win_native {
         use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
         use windows_sys::Win32::UI::Input::KeyboardAndMouse::RegisterHotKey;
         use windows_sys::Win32::UI::Shell::{
-            Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
-            NOTIFYICONDATAW,
+            Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
         };
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, LoadIconW,
@@ -222,12 +222,12 @@ pub mod win_native {
             wparam: WPARAM,
             lparam: LPARAM,
         ) -> LRESULT {
+            use windows_sys::Win32::Foundation::POINT;
             use windows_sys::Win32::UI::WindowsAndMessaging::{
                 AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, PostQuitMessage,
                 SetForegroundWindow, TrackPopupMenu, MF_STRING, TPM_RIGHTBUTTON, WM_COMMAND,
                 WM_DESTROY, WM_HOTKEY, WM_RBUTTONUP,
             };
-            use windows_sys::Win32::Foundation::POINT;
             match msg {
                 WM_HOTKEY => {
                     if let Ok(guard) = ID_TO_FEATURE.lock() {
@@ -243,8 +243,7 @@ pub mod win_native {
                     if lparam as u32 == WM_RBUTTONUP {
                         unsafe {
                             let menu = CreatePopupMenu();
-                            let capture: Vec<u16> =
-                                "Capture\0".encode_utf16().collect();
+                            let capture: Vec<u16> = "Capture\0".encode_utf16().collect();
                             let exit: Vec<u16> = "Exit FusionDesk\0".encode_utf16().collect();
                             AppendMenuW(menu, MF_STRING, IDM_CAPTURE, capture.as_ptr());
                             AppendMenuW(menu, MF_STRING, IDM_EXIT, exit.as_ptr());

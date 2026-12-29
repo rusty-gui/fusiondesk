@@ -13,19 +13,63 @@ pub const RPC_ADDR: &str = "127.0.0.1:60828";
 /// Route table: (method, path, description). Kept as data so the settings
 /// UI and docs can render exactly what the server implements.
 pub const ROUTES: &[(&str, &str, &str)] = &[
-    ("GET", "/selection_translate", "Pot compat: translate current selection"),
-    ("GET", "/input_translate", "Pot compat: open input-translate window"),
-    ("GET", "/ocr_recognize", "Pot compat: screenshot OCR (?screenshot=false for clipboard)"),
-    ("GET", "/ocr_translate", "Pot compat: screenshot OCR + translate"),
+    (
+        "GET",
+        "/selection_translate",
+        "Pot compat: translate current selection",
+    ),
+    (
+        "GET",
+        "/input_translate",
+        "Pot compat: open input-translate window",
+    ),
+    (
+        "GET",
+        "/ocr_recognize",
+        "Pot compat: screenshot OCR (?screenshot=false for clipboard)",
+    ),
+    (
+        "GET",
+        "/ocr_translate",
+        "Pot compat: screenshot OCR + translate",
+    ),
     ("POST", "/translate", "Translate posted text"),
     ("GET", "/capture", "FusionDesk: start region capture"),
-    ("GET", "/pin_clipboard", "FusionDesk: pin clipboard image/text"),
-    ("GET", "/pin_window", "FusionDesk: pin a window (live thumbnail)"),
-    ("GET", "/record_toggle", "FusionDesk: toggle screen recording"),
-    ("GET", "/feature/enable", "FusionDesk: enable feature (?id=capture.basic)"),
-    ("GET", "/feature/disable", "FusionDesk: disable feature (?id=ocr.local)"),
-    ("GET", "/feature/list", "FusionDesk: list features and states"),
-    ("GET", "/theme/set", "FusionDesk: switch skin (?id=default-dark)"),
+    (
+        "GET",
+        "/pin_clipboard",
+        "FusionDesk: pin clipboard image/text",
+    ),
+    (
+        "GET",
+        "/pin_window",
+        "FusionDesk: pin a window (live thumbnail)",
+    ),
+    (
+        "GET",
+        "/record_toggle",
+        "FusionDesk: toggle screen recording",
+    ),
+    (
+        "GET",
+        "/feature/enable",
+        "FusionDesk: enable feature (?id=capture.basic)",
+    ),
+    (
+        "GET",
+        "/feature/disable",
+        "FusionDesk: disable feature (?id=ocr.local)",
+    ),
+    (
+        "GET",
+        "/feature/list",
+        "FusionDesk: list features and states",
+    ),
+    (
+        "GET",
+        "/theme/set",
+        "FusionDesk: switch skin (?id=default-dark)",
+    ),
     ("GET", "/health", "Liveness + version"),
 ];
 
@@ -64,13 +108,22 @@ pub fn parse_request(stream: &TcpStream) -> std::io::Result<Option<Request>> {
     if content_length > 0 {
         reader.read_exact(&mut body)?;
     }
-    Ok(Some(Request { method, path, query, body: String::from_utf8_lossy(&body).into_owned() }))
+    Ok(Some(Request {
+        method,
+        path,
+        query,
+        body: String::from_utf8_lossy(&body).into_owned(),
+    }))
 }
 
 pub fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
     query.split('&').find_map(|kv| {
         let (k, v) = kv.split_once('=')?;
-        if k == key { Some(v) } else { None }
+        if k == key {
+            Some(v)
+        } else {
+            None
+        }
     })
 }
 
@@ -89,12 +142,22 @@ pub fn serve(listener: TcpListener, handler: std::sync::Arc<Handler>) {
 }
 
 fn handle(mut stream: TcpStream, handler: &Handler) -> std::io::Result<()> {
-    let Some(req) = parse_request(&stream)? else { return Ok(()) };
-    let known = ROUTES.iter().any(|(m, p, _)| *m == req.method && *p == req.path);
+    let Some(req) = parse_request(&stream)? else {
+        return Ok(());
+    };
+    let known = ROUTES
+        .iter()
+        .any(|(m, p, _)| *m == req.method && *p == req.path);
     let (status, body) = if known {
         handler(&req)
     } else {
-        (404, format!("{{\"error\":\"unknown route {} {}\"}}", req.method, req.path))
+        (
+            404,
+            format!(
+                "{{\"error\":\"unknown route {} {}\"}}",
+                req.method, req.path
+            ),
+        )
     };
     let reason = match status {
         200 => "OK",
@@ -130,13 +193,13 @@ mod tests {
     fn http_round_trip() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let handler: std::sync::Arc<Handler> =
-            std::sync::Arc::new(Box::new(|req: &Request| {
-                (200, format!("{{\"path\":\"{}\"}}", req.path))
-            }));
+        let handler: std::sync::Arc<Handler> = std::sync::Arc::new(Box::new(|req: &Request| {
+            (200, format!("{{\"path\":\"{}\"}}", req.path))
+        }));
         std::thread::spawn(move || serve(listener, handler));
         let mut s = TcpStream::connect(addr).unwrap();
-        s.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n").unwrap();
+        s.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
         let mut resp = String::new();
         s.read_to_string(&mut resp).unwrap();
         assert!(resp.contains("200 OK"), "{resp}");

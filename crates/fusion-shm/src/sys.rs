@@ -36,9 +36,11 @@ impl Drop for Mapping {
         unsafe {
             use windows_sys::Win32::Foundation::CloseHandle;
             use windows_sys::Win32::System::Memory::UnmapViewOfFile;
-            UnmapViewOfFile(windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS {
-                Value: self.ptr as *mut c_void,
-            });
+            UnmapViewOfFile(
+                windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS {
+                    Value: self.ptr as *mut c_void,
+                },
+            );
             CloseHandle(self.handle);
         }
     }
@@ -154,8 +156,7 @@ mod posix {
 
     fn posix_name(logical: &str) -> Result<CString, ShmError> {
         // POSIX shm names: one leading slash, no other slashes.
-        CString::new(format!("/{logical}"))
-            .map_err(|_| ShmError::InvalidName(logical.to_string()))
+        CString::new(format!("/{logical}")).map_err(|_| ShmError::InvalidName(logical.to_string()))
     }
 
     fn map_fd(fd: c_int, len: usize) -> Result<*mut u8, ShmError> {
@@ -171,7 +172,10 @@ mod posix {
         };
         if ptr as isize == -1 {
             // MAP_FAILED
-            return Err(ShmError::Os { op: "mmap", code: errno() });
+            return Err(ShmError::Os {
+                op: "mmap",
+                code: errno(),
+            });
         }
         Ok(ptr as *mut u8)
     }
@@ -184,12 +188,18 @@ mod posix {
             return Err(if code == EEXIST {
                 ShmError::AlreadyExists(logical.to_string())
             } else {
-                ShmError::Os { op: "shm_open(create)", code }
+                ShmError::Os {
+                    op: "shm_open(create)",
+                    code,
+                }
             });
         }
         let result = (|| {
             if unsafe { ftruncate(fd, len as i64) } != 0 {
-                return Err(ShmError::Os { op: "ftruncate", code: errno() });
+                return Err(ShmError::Os {
+                    op: "ftruncate",
+                    code: errno(),
+                });
             }
             map_fd(fd, len)
         })();
@@ -212,7 +222,10 @@ mod posix {
             return Err(if code == ENOENT {
                 ShmError::NotFound(logical.to_string())
             } else {
-                ShmError::Os { op: "shm_open(open)", code }
+                ShmError::Os {
+                    op: "shm_open(open)",
+                    code,
+                }
             });
         }
         let result = map_fd(fd, len);
@@ -227,7 +240,10 @@ mod posix {
             if code == ENOENT {
                 return Err(ShmError::NotFound(logical.to_string()));
             }
-            return Err(ShmError::Os { op: "shm_unlink", code });
+            return Err(ShmError::Os {
+                op: "shm_unlink",
+                code,
+            });
         }
         Ok(())
     }
@@ -242,8 +258,7 @@ mod win {
         INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::System::Memory::{
-        CreateFileMappingW, MapViewOfFile, OpenFileMappingW, FILE_MAP_ALL_ACCESS,
-        PAGE_READWRITE,
+        CreateFileMappingW, MapViewOfFile, OpenFileMappingW, FILE_MAP_ALL_ACCESS, PAGE_READWRITE,
     };
 
     fn wide_name(logical: &str) -> Vec<u16> {
@@ -258,9 +273,16 @@ mod win {
         if view.Value.is_null() {
             let code = unsafe { GetLastError() } as i32;
             unsafe { CloseHandle(handle) };
-            return Err(ShmError::Os { op: "MapViewOfFile", code });
+            return Err(ShmError::Os {
+                op: "MapViewOfFile",
+                code,
+            });
         }
-        Ok(Mapping { ptr: view.Value as *mut u8, len, handle })
+        Ok(Mapping {
+            ptr: view.Value as *mut u8,
+            len,
+            handle,
+        })
     }
 
     pub fn create(logical: &str, len: usize) -> Result<Mapping, ShmError> {
@@ -298,7 +320,10 @@ mod win {
             return Err(if code == ERROR_FILE_NOT_FOUND {
                 ShmError::NotFound(logical.to_string())
             } else {
-                ShmError::Os { op: "OpenFileMappingW", code: code as i32 }
+                ShmError::Os {
+                    op: "OpenFileMappingW",
+                    code: code as i32,
+                }
             });
         }
         map_handle(handle, len)

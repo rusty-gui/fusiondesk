@@ -15,6 +15,8 @@
 
 use fusion_proto::ThemeTokens;
 
+pub mod pages;
+
 /// How long `Balanced` mode keeps a hidden WebView alive after close,
 /// hoping the user reopens it. Long enough to cover "closed by accident /
 /// quick re-check", short enough that the WebView's memory is not held
@@ -266,7 +268,7 @@ pub fn apply_theme_tokens_js(tokens: &ThemeTokens, custom_css: &str) -> String {
 /// built `wry::WebView` to [`webview::ManagedWebView::attach`].
 #[cfg(feature = "webview")]
 pub mod webview {
-    use super::{apply_theme_js, apply_theme_tokens_js, UiAction, UiLifecycle, UiMode};
+    use super::{apply_theme_js, apply_theme_tokens_js, UiAction, UiLifecycle, UiMode, UiState};
     use fusion_proto::ThemeTokens;
 
     /// A live wry WebView plus the theme-injection entry points.
@@ -312,7 +314,10 @@ pub mod webview {
 
     impl ManagedWebView {
         pub fn new(mode: UiMode) -> Self {
-            Self { lifecycle: UiLifecycle::new(mode), host: None }
+            Self {
+                lifecycle: UiLifecycle::new(mode),
+                host: None,
+            }
         }
 
         pub fn lifecycle(&self) -> &UiLifecycle {
@@ -368,6 +373,73 @@ pub mod webview {
             }
         }
     }
+    /// Run a translate/settings window to completion (blocks). The
+    /// window starts visible; closing it hides or destroys the WebView
+    /// per `mode` — Balanced keeps the process alive for the retention
+    /// window so a reopen is instant, then exits (memory returned).
+    /// IPC messages from the page are forwarded to `on_ipc`.
+    pub fn run_window(
+        title: &str,
+        html: String,
+        mode: UiMode,
+        theme: &ThemeTokens,
+        on_ipc: impl Fn(String) + 'static,
+    ) -> Result<(), String> {
+        use std::time::{Duration, Instant};
+        use tao::event::{Event, WindowEvent};
+        use tao::event_loop::{ControlFlow, EventLoopBuilder};
+        use tao::window::WindowBuilder;
+
+        let event_loop = EventLoopBuilder::new().build();
+        let window = WindowBuilder::new()
+            .with_title(title)
+            .with_inner_size(tao::dpi::LogicalSize::new(420.0, 520.0))
+            .build(&event_loop)
+            .map_err(|e| format!("ui window: {e}"))?;
+        let webview = wry::WebViewBuilder::new()
+            .with_html(html)
+            .with_ipc_handler(move |req| on_ipc(req.body().clone()))
+            .build(&window)
+            .map_err(|e| format!("ui webview: {e}"))?;
+        let _ = webview.evaluate_script(&apply_theme_tokens_js(theme, ""));
+
+        let started = Instant::now();
+        let mut lifecycle = UiLifecycle::new(mode);
+        lifecycle.on_open(0);
+        let mut webview = Some(webview);
+        let window_id = window.id();
+        event_loop.run(move |event, _, control_flow| {
+            let now_ms = started.elapsed().as_millis() as u64;
+            match event {
+                Event::WindowEvent {
+                    event: WindowEvent::CloseRequested,
+                    window_id: id,
+                    ..
+                } if id == window_id => match lifecycle.on_close(now_ms) {
+                    UiAction::DestroyWebView => {
+                        webview = None;
+                        *control_flow = ControlFlow::Exit;
+                    }
+                    UiAction::HideWebView => {
+                        window.set_visible(false);
+                        *control_flow =
+                            ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(500));
+                    }
+                    _ => {}
+                },
+                Event::MainEventsCleared => {
+                    if lifecycle.tick(now_ms) == UiAction::DestroyWebView {
+                        webview = None;
+                        *control_flow = ControlFlow::Exit;
+                    } else if lifecycle.state() == UiState::HiddenRetained {
+                        *control_flow =
+                            ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(500));
+                    }
+                }
+                _ => {}
+            }
+        });
+    }
 }
 
 #[cfg(test)]
@@ -394,14 +466,20 @@ mod tests {
         assert_eq!(ui.on_open(0), UiAction::CreateWebView);
         assert_eq!(ui.on_close(10_000), UiAction::HideWebView);
         assert_eq!(ui.state(), UiState::HiddenRetained);
-        assert_eq!(ui.retention_deadline_ms(), Some(10_000 + BALANCED_RETENTION_MS));
+        assert_eq!(
+            ui.retention_deadline_ms(),
+            Some(10_000 + BALANCED_RETENTION_MS)
+        );
         // Inside the window: tick does nothing, reopen reuses the WebView.
         assert_eq!(ui.tick(10_000 + BALANCED_RETENTION_MS - 1), UiAction::None);
         assert_eq!(ui.on_open(20_000), UiAction::ShowExisting);
         assert_eq!(ui.created_count(), 1);
         // Close again and let the full window elapse.
         assert_eq!(ui.on_close(30_000), UiAction::HideWebView);
-        assert_eq!(ui.tick(30_000 + BALANCED_RETENTION_MS), UiAction::DestroyWebView);
+        assert_eq!(
+            ui.tick(30_000 + BALANCED_RETENTION_MS),
+            UiAction::DestroyWebView
+        );
         assert_eq!(ui.state(), UiState::Destroyed);
         assert_eq!(ui.tick(999_999), UiAction::None); // no double-destroy
     }
@@ -437,7 +515,10 @@ mod tests {
         ui.on_close(1_000);
         // Warm -> Balanced while hidden starts the 45s clock at switch time.
         assert_eq!(ui.set_mode(UiMode::Balanced, 5_000), UiAction::None);
-        assert_eq!(ui.retention_deadline_ms(), Some(5_000 + BALANCED_RETENTION_MS));
+        assert_eq!(
+            ui.retention_deadline_ms(),
+            Some(5_000 + BALANCED_RETENTION_MS)
+        );
         // Balanced -> Warm cancels the clock.
         assert_eq!(ui.set_mode(UiMode::Warm, 6_000), UiAction::None);
         assert_eq!(ui.retention_deadline_ms(), None);
