@@ -1,10 +1,21 @@
 //! Cloud OCR fallback: ocr.space or an OpenAI-compatible vision model.
 //! Keys come from user config at runtime — never hardcoded, never in
-//! the repo. The image is sent only when this tier is reached.
+//! the repo. The image is sent only when this tier is reached *and*
+//! the user opted in (`OcrConfig::allow_cloud_fallback`), always over
+//! HTTPS, downsampled to a bounded payload; responses are read with a
+//! hard size cap so a hostile/broken endpoint cannot balloon memory.
 
 use crate::{OcrLine, OcrWord, RectSer};
 use fusion_capture::image::FrameBuffer;
 use serde::{Deserialize, Serialize};
+use std::io::Read;
+
+/// Longest edge (px) of an image uploaded to a cloud provider.
+pub const MAX_UPLOAD_LONG_EDGE: u32 = 4096;
+/// Hard cap on the encoded upload payload.
+pub const MAX_UPLOAD_BYTES: usize = 16 * 1024 * 1024;
+/// Hard cap on a provider response body.
+pub const MAX_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CloudConfig {
@@ -28,7 +39,7 @@ impl Default for CloudConfig {
     }
 }
 
-fn base64_encode(data: &[u8]) -> String {
+pub(crate) fn base64_encode(data: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
@@ -50,12 +61,127 @@ pub fn recognize(frame: &FrameBuffer, cfg: &CloudConfig) -> Result<Vec<OcrLine>,
     }
 }
 
+/// Dimensions to upload at: long edge capped at
+/// [`MAX_UPLOAD_LONG_EDGE`] and pixel count capped so the 24-bit BMP
+/// stays within [`MAX_UPLOAD_BYTES`]. Aspect preserved, never upscale.
+pub fn target_upload_dims(width: u32, height: u32) -> (u32, u32) {
+    if width == 0 || height == 0 {
+        return (width, height);
+    }
+    let long = width.max(height) as f64;
+    // BMP24 payload ≈ 3 bytes/px (+ row padding + 54-byte header);
+    // budget pixels conservatively so the encoded form fits.
+    let max_pixels = (MAX_UPLOAD_BYTES as f64 - 4096.0) / 3.0;
+    let pixels = width as f64 * height as f64;
+    let scale = (MAX_UPLOAD_LONG_EDGE as f64 / long)
+        .min((max_pixels / pixels).sqrt())
+        .min(1.0);
+    if scale >= 1.0 {
+        return (width, height);
+    }
+    (
+        ((width as f64 * scale).floor() as u32).max(1),
+        ((height as f64 * scale).floor() as u32).max(1),
+    )
+}
+
+/// Nearest-neighbour downsample (OCR does not need a fancy filter,
+/// and this keeps the worker dependency-free).
+fn downsample(frame: &FrameBuffer, width: u32, height: u32) -> FrameBuffer {
+    let mut out = FrameBuffer::new(width, height);
+    for y in 0..height {
+        let sy = (y as u64 * frame.height as u64 / height.max(1) as u64) as u32;
+        for x in 0..width {
+            let sx = (x as u64 * frame.width as u64 / width.max(1) as u64) as u32;
+            let px = frame.pixel(
+                sx.min(frame.width.saturating_sub(1)),
+                sy.min(frame.height.saturating_sub(1)),
+            );
+            if let Some(px) = px {
+                out.set_pixel(x, y, px);
+            }
+        }
+    }
+    out
+}
+
+/// Encode the frame for upload within the payload caps. Returns the
+/// BMP bytes plus the factor that maps uploaded coordinates back to
+/// original-frame coordinates (1.0 when no downsampling happened).
+pub fn prepare_upload(frame: &FrameBuffer) -> Result<(Vec<u8>, f64, f64), String> {
+    let (tw, th) = target_upload_dims(frame.width, frame.height);
+    let scaled;
+    let upload = if (tw, th) == (frame.width, frame.height) {
+        frame
+    } else {
+        scaled = downsample(frame, tw, th);
+        &scaled
+    };
+    let bmp = upload.to_bmp_bytes_24();
+    if bmp.len() > MAX_UPLOAD_BYTES {
+        return Err(format!(
+            "cloud OCR upload too large: {} bytes after downsampling to {tw}x{th} \
+             (limit {MAX_UPLOAD_BYTES})",
+            bmp.len()
+        ));
+    }
+    let fx = if tw > 0 {
+        frame.width as f64 / tw as f64
+    } else {
+        1.0
+    };
+    let fy = if th > 0 {
+        frame.height as f64 / th as f64
+    } else {
+        1.0
+    };
+    Ok((bmp, fx, fy))
+}
+
+/// Map provider-reported rects (uploaded-image coordinates) back to
+/// original-frame coordinates after a downsample.
+fn rescale_lines(lines: &mut [OcrLine], fx: f64, fy: f64) {
+    if fx == 1.0 && fy == 1.0 {
+        return;
+    }
+    fn scale_rect(r: &mut RectSer, fx: f64, fy: f64) {
+        r.x = (r.x as f64 * fx).round() as i32;
+        r.y = (r.y as f64 * fy).round() as i32;
+        r.width = (r.width as f64 * fx).round() as i32;
+        r.height = (r.height as f64 * fy).round() as i32;
+    }
+    for line in lines.iter_mut() {
+        scale_rect(&mut line.rect, fx, fy);
+        for word in line.words.iter_mut() {
+            scale_rect(&mut word.rect, fx, fy);
+        }
+    }
+}
+
+/// Read a provider JSON response with a hard size cap
+/// ([`MAX_RESPONSE_BYTES`]); one extra byte is read so an over-cap
+/// body is an explicit error, not a silent truncation.
+fn read_json_capped(resp: ureq::Response, what: &str) -> Result<serde_json::Value, String> {
+    let mut bytes = Vec::new();
+    resp.into_reader()
+        .take(MAX_RESPONSE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("{what} read: {e}"))?;
+    if bytes.len() as u64 > MAX_RESPONSE_BYTES {
+        return Err(format!(
+            "{what} response exceeds {MAX_RESPONSE_BYTES} bytes; refusing to parse"
+        ));
+    }
+    serde_json::from_slice(&bytes).map_err(|e| format!("{what} parse: {e}"))
+}
+
 fn ocr_space(frame: &FrameBuffer, cfg: &CloudConfig) -> Result<Vec<OcrLine>, String> {
     if cfg.api_key.is_empty() {
         return Err("ocr.space needs your own api_key (free key at ocr.space)".into());
     }
-    let b64 = format!("data:image/bmp;base64,{}", base64_encode(&frame.to_bmp_bytes_24()));
-    let resp: serde_json::Value = ureq::post("https://api.ocr.space/parse/image")
+    let (bmp, fx, fy) = prepare_upload(frame)?;
+    let b64 = format!("data:image/bmp;base64,{}", base64_encode(&bmp));
+    let resp = ureq::post("https://api.ocr.space/parse/image")
         .timeout(std::time::Duration::from_secs(60))
         .send_form(&[
             ("apikey", cfg.api_key.as_str()),
@@ -64,10 +190,11 @@ fn ocr_space(frame: &FrameBuffer, cfg: &CloudConfig) -> Result<Vec<OcrLine>, Str
             ("isOverlayRequired", "true"),
             ("scale", "true"),
         ])
-        .map_err(|e| format!("ocr.space request: {e}"))?
-        .into_json()
-        .map_err(|e| format!("ocr.space parse: {e}"))?;
-    parse_ocr_space(&resp)
+        .map_err(|e| format!("ocr.space request: {e}"))?;
+    let resp = read_json_capped(resp, "ocr.space")?;
+    let mut lines = parse_ocr_space(&resp)?;
+    rescale_lines(&mut lines, fx, fy);
+    Ok(lines)
 }
 
 /// Parse ocr.space overlay JSON into lines/words. Pure, unit-tested.
@@ -145,8 +272,18 @@ fn vision(frame: &FrameBuffer, cfg: &CloudConfig) -> Result<Vec<OcrLine>, String
     if cfg.api_key.is_empty() || cfg.base_url.is_empty() || cfg.model.is_empty() {
         return Err("vision OCR needs base_url + model + your own api_key".into());
     }
-    let b64 = base64_encode(&frame.to_bmp_bytes_24());
-    let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
+    // The screenshot and the API key must never travel in cleartext:
+    // HTTPS only, no http:// exception (including "localhost" relays).
+    let base = cfg.base_url.trim().trim_end_matches('/');
+    if !base.to_ascii_lowercase().starts_with("https://") {
+        return Err(format!(
+            "vision OCR base_url must use https:// (got {base:?}); \
+             refusing to send the image and api_key over cleartext"
+        ));
+    }
+    let (bmp, _fx, _fy) = prepare_upload(frame)?;
+    let b64 = base64_encode(&bmp);
+    let url = format!("{base}/chat/completions");
     let body = serde_json::json!({
         "model": cfg.model,
         "messages": [{
@@ -158,13 +295,12 @@ fn vision(frame: &FrameBuffer, cfg: &CloudConfig) -> Result<Vec<OcrLine>, String
         }],
         "max_tokens": 2048
     });
-    let resp: serde_json::Value = ureq::post(&url)
+    let resp = ureq::post(&url)
         .timeout(std::time::Duration::from_secs(90))
         .set("Authorization", &format!("Bearer {}", cfg.api_key))
         .send_json(body)
-        .map_err(|e| format!("vision OCR request: {e}"))?
-        .into_json()
-        .map_err(|e| format!("vision OCR parse: {e}"))?;
+        .map_err(|e| format!("vision OCR request: {e}"))?;
+    let resp = read_json_capped(resp, "vision OCR")?;
     let text = resp
         .pointer("/choices/0/message/content")
         .and_then(|v| v.as_str())
@@ -209,5 +345,72 @@ mod tests {
     fn unconfigured_cloud_is_explicit() {
         let frame = FrameBuffer::new(4, 4);
         assert!(recognize(&frame, &CloudConfig::default()).is_err());
+    }
+
+    #[test]
+    fn vision_requires_https() {
+        let frame = FrameBuffer::new(4, 4);
+        let mut cfg = CloudConfig {
+            provider: "vision".into(),
+            api_key: "k".into(),
+            base_url: "http://api.example.com/v1".into(),
+            model: "m".into(),
+            language: String::new(),
+        };
+        // Rejected before any network traffic.
+        let err = recognize(&frame, &cfg).unwrap_err();
+        assert!(err.contains("https://"), "{err}");
+        cfg.base_url = "api.example.com/v1".into();
+        assert!(recognize(&frame, &cfg).unwrap_err().contains("https://"));
+    }
+
+    #[test]
+    fn upload_dims_cap_long_edge_and_payload() {
+        // Small frames pass through untouched.
+        assert_eq!(target_upload_dims(1920, 1080), (1920, 1080));
+        // Long edge > 4096 downsamples, aspect preserved.
+        let (w, h) = target_upload_dims(8192, 1024);
+        assert_eq!(w, MAX_UPLOAD_LONG_EDGE);
+        assert_eq!(h, 512);
+        // A 4096x4096 frame fits the long-edge cap but its BMP24 would
+        // be ~50 MiB: pixel budget shrinks it under 16 MiB.
+        let (w, h) = target_upload_dims(4096, 4096);
+        assert!(w <= MAX_UPLOAD_LONG_EDGE && h <= MAX_UPLOAD_LONG_EDGE);
+        assert!((w as usize * 3 + 3) / 4 * 4 * h as usize + 54 <= MAX_UPLOAD_BYTES);
+        // Extreme aspect stays >= 1px on the short edge.
+        let (w, h) = target_upload_dims(100_000, 10);
+        assert_eq!(w, MAX_UPLOAD_LONG_EDGE);
+        assert_eq!(h, 1);
+    }
+
+    #[test]
+    fn prepare_upload_downsamples_and_reports_scale() {
+        let mut frame = FrameBuffer::new(8192, 64);
+        frame.fill([7, 8, 9, 255]);
+        let (bmp, fx, fy) = prepare_upload(&frame).unwrap();
+        assert!(bmp.len() <= MAX_UPLOAD_BYTES);
+        assert_eq!(fx, 2.0);
+        assert_eq!(fy, 2.0);
+        // Small frame: no scaling.
+        let (bmp, fx, fy) = prepare_upload(&FrameBuffer::new(8, 8)).unwrap();
+        assert_eq!((fx, fy), (1.0, 1.0));
+        assert!(bmp.len() < 1024);
+    }
+
+    #[test]
+    fn rescale_maps_rects_back_to_original() {
+        let mut lines = vec![OcrLine {
+            text: "hi".into(),
+            rect: RectSer { x: 10, y: 5, width: 40, height: 12 },
+            words: vec![OcrWord {
+                text: "hi".into(),
+                rect: RectSer { x: 10, y: 5, width: 40, height: 12 },
+                confidence: -1.0,
+            }],
+            confidence: -1.0,
+        }];
+        rescale_lines(&mut lines, 2.0, 2.0);
+        assert_eq!(lines[0].rect.x, 20);
+        assert_eq!(lines[0].words[0].rect.width, 80);
     }
 }

@@ -71,6 +71,8 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
         "FusionDesk: switch skin (?id=default-dark)",
     ),
     ("GET", "/health", "Liveness + version"),
+    ("POST", "/ui/mode", "Persist UI memory mode"),
+    ("POST", "/ui/command", "WebView copy/tts commands"),
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,6 +81,45 @@ pub struct Request {
     pub path: String,
     pub query: String,
     pub body: String,
+    pub token: Option<String>,
+    pub host_ok: bool,
+    pub origin_ok: bool,
+}
+
+pub const MAX_BODY: usize = 1 << 20;
+pub const MAX_HEADER_BYTES: usize = 16 << 10;
+pub const MAX_CONNECTIONS: usize = 16;
+
+/// Expected RPC token, set once by core at startup. Empty = auth not
+/// configured (tests); production core always sets it.
+pub static EXPECTED_TOKEN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+pub fn authorized(req: &Request) -> bool {
+    if !req.host_ok || !req.origin_ok {
+        return false;
+    }
+    if req.path == "/health" {
+        return true;
+    }
+    match EXPECTED_TOKEN.get() {
+        None => true,
+        Some(expected) => req
+            .token
+            .as_deref()
+            .map(|t| constant_time_eq(t.as_bytes(), expected.as_bytes()))
+            .unwrap_or(false),
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 pub fn parse_request(stream: &TcpStream) -> std::io::Result<Option<Request>> {
@@ -94,14 +135,47 @@ pub fn parse_request(stream: &TcpStream) -> std::io::Result<Option<Request>> {
         Some((p, q)) => (p.to_string(), q.to_string()),
         None => (target, String::new()),
     };
+    if line.len() > MAX_HEADER_BYTES {
+        return Ok(None);
+    }
     let mut content_length = 0usize;
+    let mut token = None;
+    let mut host_ok = false;
+    let mut origin_ok = true;
+    let mut header_bytes = line.len();
     loop {
         let mut h = String::new();
         if reader.read_line(&mut h)? == 0 || h == "\r\n" || h == "\n" {
             break;
         }
-        if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
-            content_length = v.trim().parse().unwrap_or(0).min(1 << 20);
+        header_bytes += h.len();
+        if header_bytes > MAX_HEADER_BYTES {
+            return Ok(None);
+        }
+        let lower = h.to_ascii_lowercase();
+        if let Some(v) = lower.strip_prefix("content-length:") {
+            content_length = v.trim().parse().unwrap_or(0);
+            if content_length > MAX_BODY {
+                // Signal oversize via a sentinel path; handle() -> 413.
+                return Ok(Some(Request {
+                    method,
+                    path: "/__too_large".into(),
+                    query: String::new(),
+                    body: String::new(),
+                    token: None,
+                    host_ok: true,
+                    origin_ok: true,
+                }));
+            }
+        } else if let Some(v) = lower.strip_prefix("x-fusiondesk-token:") {
+            token = Some(v.trim().to_string());
+        } else if let Some(v) = lower.strip_prefix("host:") {
+            let host = v.trim();
+            host_ok = host.starts_with("127.0.0.1") || host.starts_with("localhost");
+        } else if let Some(v) = lower.strip_prefix("origin:") {
+            let origin = v.trim();
+            origin_ok = origin.starts_with("http://127.0.0.1")
+                || origin.starts_with("http://localhost");
         }
     }
     let mut body = vec![0u8; content_length];
@@ -113,18 +187,39 @@ pub fn parse_request(stream: &TcpStream) -> std::io::Result<Option<Request>> {
         path,
         query,
         body: String::from_utf8_lossy(&body).into_owned(),
+        token,
+        host_ok,
+        origin_ok,
     }))
 }
 
-pub fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
+pub fn query_param(query: &str, key: &str) -> Option<String> {
     query.split('&').find_map(|kv| {
         let (k, v) = kv.split_once('=')?;
         if k == key {
-            Some(v)
+            Some(percent_decode(v))
         } else {
             None
         }
     })
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Handler returns (status, JSON body). M1 wires health/feature routes;
@@ -132,11 +227,20 @@ pub fn query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
 pub type Handler = Box<dyn Fn(&Request) -> (u16, String) + Send + Sync>;
 
 pub fn serve(listener: TcpListener, handler: std::sync::Arc<Handler>) {
+    static ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
+        if ACTIVE.load(std::sync::atomic::Ordering::SeqCst) >= MAX_CONNECTIONS {
+            drop(stream);
+            continue;
+        }
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+        let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
         let handler = handler.clone();
+        ACTIVE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         std::thread::spawn(move || {
             let _ = handle(stream, &handler);
+            ACTIVE.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
         });
     }
 }
@@ -148,7 +252,11 @@ fn handle(mut stream: TcpStream, handler: &Handler) -> std::io::Result<()> {
     let known = ROUTES
         .iter()
         .any(|(m, p, _)| *m == req.method && *p == req.path);
-    let (status, body) = if known {
+    let (status, body) = if req.path == "/__too_large" {
+        (413, "{\"error\":\"payload too large\"}".into())
+    } else if !authorized(&req) {
+        (401, "{\"error\":\"unauthorized: X-FusionDesk-Token required\"}".into())
+    } else if known {
         handler(&req)
     } else {
         (
@@ -162,6 +270,8 @@ fn handle(mut stream: TcpStream, handler: &Handler) -> std::io::Result<()> {
     let reason = match status {
         200 => "OK",
         404 => "Not Found",
+        401 => "Unauthorized",
+        413 => "Payload Too Large",
         501 => "Not Implemented",
         _ => "Error",
     };
@@ -185,7 +295,7 @@ mod tests {
 
     #[test]
     fn query_params_parsed() {
-        assert_eq!(query_param("id=ocr.local&x=1", "id"), Some("ocr.local"));
+        assert_eq!(query_param("id=ocr.local&x=1", "id").as_deref(), Some("ocr.local"));
         assert_eq!(query_param("x=1", "id"), None);
     }
 

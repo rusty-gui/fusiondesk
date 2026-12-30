@@ -20,7 +20,10 @@ pub enum SensitiveKind {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SensitiveHit {
     pub kind: SensitiveKind,
-    /// Matched text (for the confirmation UI; never logged by default).
+    /// Matched text, in-process only: `skip_serializing` guarantees a
+    /// hit can never leak the sensitive plaintext over the worker
+    /// protocol or into a log — only `kind` + `rect` cross the wire.
+    #[serde(skip_serializing, default)]
     pub text: String,
     pub rect: RectSer,
 }
@@ -304,5 +307,22 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].rect.x, 50);
         assert_eq!(hits[0].rect.width, 110);
+    }
+
+    #[test]
+    fn serialized_hit_never_contains_plaintext() {
+        let line = OcrLine {
+            text: "call 13800138000 now".into(),
+            rect: RectSer { x: 0, y: 0, width: 200, height: 20 },
+            words: Vec::new(),
+            confidence: 90.0,
+        };
+        let hits = find_sensitive(&[line]);
+        assert_eq!(hits[0].text, "13800138000"); // in-process only
+        let json = serde_json::to_string(&hits).unwrap();
+        assert!(!json.contains("13800138000"), "{json}");
+        assert!(!json.contains("\"text\""), "{json}");
+        assert!(json.contains("Phone"), "{json}");
+        assert!(json.contains("\"rect\""), "{json}");
     }
 }

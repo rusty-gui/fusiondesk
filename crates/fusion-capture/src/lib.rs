@@ -5,6 +5,8 @@
 //! - **Pure logic** (this file's modules, platform-independent, fully
 //!   unit-tested): [`image`] BGRA frame buffer + BMP encoding,
 //!   [`selection`] drag-selection geometry/state machine + DPI math,
+//!   [`toolbar`] post-selection editing phase + completion toolbar
+//!   (贴图/复制/保存/标注-reserved/取消) layout, hit-testing, keys,
 //!   [`annotate`] annotation model/undo/rasterizer, [`pin`]
 //!   pinned-window drag/zoom/opacity/double-click state.
 //! - **Native layer** (`windows.rs`, written separately): Win32 overlay
@@ -26,11 +28,13 @@ pub mod annotate;
 pub mod image;
 pub mod pin;
 pub mod selection;
+pub mod toolbar;
 
 pub use annotate::{AnnotationDoc, AnnotationItem, Color};
 pub use image::FrameBuffer;
 pub use pin::{PinAction, PinState};
 pub use selection::{FPoint, Monitor, MouseButton, Point, Rect, SelectionState};
+pub use toolbar::{EditorState, ToolbarAction};
 
 /// Placeholder entry point for the capture worker.
 ///

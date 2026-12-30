@@ -214,7 +214,10 @@ pub struct FeaturesFile {
     #[serde(default = "default_media_ttl")]
     pub media_idle_unload_secs: u64,
     pub features: HashMap<String, FeatureConfig>,
+    #[serde(default = "default_theme")]
+    pub theme_id: String,
 }
+fn default_theme() -> String { "default-dark".into() }
 fn default_preset() -> String {
     "full".into()
 }
@@ -254,6 +257,7 @@ impl Default for FeaturesFile {
             ocr_idle_unload_secs: default_ocr_ttl(),
             media_idle_unload_secs: default_media_ttl(),
             features,
+            theme_id: default_theme(),
         }
     }
 }
@@ -261,7 +265,15 @@ impl Default for FeaturesFile {
 impl FeaturesFile {
     pub fn load(path: &std::path::Path) -> std::io::Result<Self> {
         match std::fs::read_to_string(path) {
-            Ok(text) => Ok(serde_json::from_str(&text).unwrap_or_default()),
+            Ok(text) => match serde_json::from_str(&text) {
+                Ok(cfg) => Ok(cfg),
+                Err(_) => {
+                    // Never silently re-enable defaults on corrupt config:
+                    // preserve the broken file for inspection.
+                    let _ = std::fs::rename(path, path.with_extension("json.corrupt"));
+                    Ok(Self::default())
+                }
+            },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(e),
         }
@@ -271,7 +283,9 @@ impl FeaturesFile {
             std::fs::create_dir_all(dir)?;
         }
         let text = serde_json::to_string_pretty(self).unwrap();
-        std::fs::write(path, text)
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, text)?;
+        std::fs::rename(&tmp, path)
     }
 }
 
@@ -308,7 +322,7 @@ impl std::error::Error for FeatureError {}
 
 pub struct FeatureManager {
     pub entries: HashMap<&'static str, FeatureEntry>,
-    pub worker_pids: HashMap<WorkerKind, u32>,
+    pub worker_children: Vec<(WorkerKind, std::process::Child)>,
 }
 
 impl FeatureManager {
@@ -338,10 +352,31 @@ impl FeatureManager {
             .collect();
         Self {
             entries,
-            worker_pids: HashMap::new(),
+            worker_children: Vec::new(),
         }
     }
 
+    /// Reap exited worker children; returns how many were removed.
+    /// Fresh-capture depends on this: a dead capture worker must never
+    /// block the next capture.
+    pub fn reap_dead_workers(&mut self) -> usize {
+        let before = self.worker_children.len();
+        self.worker_children.retain_mut(|(_, child)| {
+            matches!(child.try_wait(), Ok(None))
+        });
+        before - self.worker_children.len()
+    }
+    pub fn track_worker(&mut self, kind: WorkerKind, child: std::process::Child) {
+        self.reap_dead_workers();
+        self.worker_children.push((kind, child));
+    }
+    pub fn kill_all_workers(&mut self) {
+        for (_, child) in self.worker_children.iter_mut() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        self.worker_children.clear();
+    }
     pub fn state(&self, id: &str) -> Option<FeatureState> {
         self.entries.get(id).map(|e| e.state)
     }
@@ -412,6 +447,9 @@ impl FeatureManager {
 
     pub fn job_started(&mut self, id: &str, req_id: u64) {
         if let Some(e) = self.entries.get_mut(id) {
+            if e.state == FeatureState::Disabled {
+                return;
+            }
             e.active_jobs.insert(req_id);
             e.state = FeatureState::Active;
         }
@@ -432,7 +470,14 @@ impl FeatureManager {
     /// the only reliable way to return 100% of physical pages to the OS.
     pub fn reapable_workers(&self, now: Instant) -> Vec<WorkerKind> {
         let mut out = Vec::new();
-        for worker in self.worker_pids.keys() {
+        // Consider every worker kind that has features, not only those
+        // with a currently tracked child (state machine is the source
+        // of truth; child ownership is tracked separately).
+        let mut kinds: Vec<WorkerKind> = Vec::new();
+        for (w, _) in &self.worker_children {
+            if !kinds.contains(w) { kinds.push(*w); }
+        }
+        for worker in &kinds {
             if *worker == WorkerKind::Core {
                 continue; // resident kernel never reaps itself
             }
@@ -442,7 +487,11 @@ impl FeatureManager {
                 .filter(|e| e.spec.worker == *worker && e.state != FeatureState::Disabled)
                 .collect();
             if related.is_empty() {
-                out.push(*worker);
+                let pinned = self.entries.values()
+                    .any(|e| e.spec.worker == *worker && e.pin_count > 0);
+                if !pinned {
+                    out.push(*worker);
+                }
                 continue;
             }
             let busy = related
@@ -544,7 +593,11 @@ mod tests {
     #[test]
     fn idle_worker_reaped_only_after_ttl_and_never_with_pins() {
         let mut m = manager();
-        m.worker_pids.insert(WorkerKind::Capture, 1234);
+        #[cfg(unix)]
+        m.track_worker(WorkerKind::Capture,
+            std::process::Command::new("sleep").arg("5").spawn().unwrap());
+        #[cfg(not(unix))]
+        return;
         let t0 = Instant::now();
         m.job_started(feature::CAPTURE_BASIC.0, 1);
         assert!(m.reapable_workers(t0).is_empty());

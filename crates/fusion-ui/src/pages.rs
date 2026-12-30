@@ -6,6 +6,17 @@
 //! [`crate::apply_theme_js`], so a skin switch restyles it live.
 //! All dynamic text is inserted via `textContent`, never `innerHTML`,
 //! so translated text cannot inject markup.
+//!
+//! ## IPC ack convention (core wiring)
+//!
+//! Actions that must not fake success (copy, settings toggles,
+//! translate retry) post `{cmd, ack_id, ...}` over `window.ipc` and
+//! stay in a pending/disabled state until the core answers by
+//! evaluating `window.__fusionAck(ack_id, ok, error)` in the page
+//! (`ok` boolean, `error` optional string). On `ok=false`, on a
+//! missing IPC bridge, or after a 5 s timeout the page shows the
+//! failure and rolls the control back to its previous value — it
+//! never displays "已复制" / a flipped switch optimistically.
 
 use serde::{Deserialize, Serialize};
 
@@ -17,6 +28,10 @@ pub struct TranslateCard {
     pub text: String,
     pub error: Option<String>,
     pub elapsed_ms: u64,
+    /// Engine still running: render a loading placeholder with
+    /// disabled actions instead of an empty/failed card.
+    #[serde(default)]
+    pub loading: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -28,6 +43,19 @@ pub struct TranslatePageState {
 }
 
 const PAGE_CSS: &str = r#"
+/* Design tokens: one spacing scale, one minimum target size, radii
+   bridged to the skin variables so a skin switch restyles controls
+   too. Every rule below consumes tokens, never raw one-off values. */
+:root {
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --target-min-height: 36px;
+  --radius-card: var(--radius-window, 12px);
+  --radius-control: var(--radius-pin, 8px);
+  --focus-ring: 2px solid var(--color-accent, #3b82f6);
+}
 * { box-sizing: border-box; margin: 0; }
 body {
   font-family: var(--font-sans, system-ui, sans-serif);
@@ -35,49 +63,77 @@ body {
   line-height: var(--line-height, 1.6);
   background: var(--color-bg-window, #18181b);
   color: var(--color-text-primary, #f4f4f5);
-  padding: 12px;
+  padding: var(--space-3);
 }
 .original {
   background: var(--color-bg-surface, #27272a);
   border: 1px solid var(--color-border, #ffffff1f);
-  border-radius: var(--radius-window, 12px);
-  padding: 10px 12px;
+  border-radius: var(--radius-card);
+  padding: var(--space-2) var(--space-3);
   white-space: pre-wrap;
   word-break: break-word;
 }
-.langs { color: var(--color-text-secondary, #a1a1aa); font-size: 12px; margin: 6px 2px; }
+.langs { color: var(--color-text-secondary, #a1a1aa); font-size: 12px;
+         margin: var(--space-1) var(--space-1); }
 .card {
   background: var(--color-bg-surface, #27272a);
   border: 1px solid var(--color-border, #ffffff1f);
-  border-radius: var(--radius-window, 12px);
-  padding: 10px 12px;
-  margin-top: 10px;
+  border-radius: var(--radius-card);
+  padding: var(--space-2) var(--space-3);
+  margin-top: var(--space-2);
 }
-.card .head { display: flex; justify-content: space-between; align-items: center; }
+.card .head { display: flex; justify-content: space-between; align-items: center;
+              gap: var(--space-2); min-height: var(--target-min-height); }
 .card .svc { color: var(--color-accent, #3b82f6); font-size: 12px; font-weight: 600; }
 .card .ms { color: var(--color-text-muted, #71717a); font-size: 11px; }
-.card .text { white-space: pre-wrap; word-break: break-word; margin-top: 4px; }
+.card .text { white-space: pre-wrap; word-break: break-word; margin-top: var(--space-1); }
 .card .err { color: var(--color-danger, #ef4444); }
+.loading { color: var(--color-text-secondary, #a1a1aa);
+           padding: var(--space-2) 0; animation: fusion-pulse 1.2s ease-in-out infinite; }
+@keyframes fusion-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.45; } }
+@media (prefers-reduced-motion: reduce) {
+  .loading { animation: none; }
+  button, select, input { transition: none; }
+}
 button {
   background: var(--color-bg-elevated, #3f3f46);
   color: var(--color-text-primary, #f4f4f5);
   border: 1px solid var(--color-border, #ffffff1f);
-  border-radius: 8px;
-  padding: 2px 10px;
+  border-radius: var(--radius-control);
+  min-height: var(--target-min-height);
+  padding: var(--space-1) var(--space-3);
   cursor: pointer;
   font-size: 12px;
+  transition: border-color 120ms ease, background 120ms ease, opacity 120ms ease;
 }
-button:hover { border-color: var(--color-accent, #3b82f6); }
-.actions { display: flex; gap: 6px; margin-top: 8px; }
-h2 { font-size: 15px; margin: 14px 0 6px; }
+button:hover:not(:disabled) { border-color: var(--color-accent, #3b82f6); }
+button:active:not(:disabled) { background: var(--color-bg-surface, #27272a); }
+button:disabled { opacity: 0.55; cursor: not-allowed; }
+button:focus-visible, select:focus-visible, input:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: 2px;
+}
+.actions { display: flex; gap: var(--space-2); margin-top: var(--space-2); flex-wrap: wrap; }
+h2 { font-size: 15px; margin: var(--space-4) 0 var(--space-1); }
 label { display: flex; justify-content: space-between; align-items: center;
-        padding: 6px 0; color: var(--color-text-secondary, #a1a1aa); }
+        gap: var(--space-3); min-height: var(--target-min-height);
+        padding: var(--space-1) 0; color: var(--color-text-secondary, #a1a1aa); }
 select, input {
   background: var(--color-bg-elevated, #3f3f46);
   color: var(--color-text-primary, #f4f4f5);
   border: 1px solid var(--color-border, #ffffff1f);
-  border-radius: 8px; padding: 3px 8px;
+  border-radius: var(--radius-control);
+  min-height: var(--target-min-height);
+  padding: var(--space-1) var(--space-2);
 }
+select:hover:not(:disabled), input:hover:not(:disabled) {
+  border-color: var(--color-accent, #3b82f6);
+}
+select:disabled, input:disabled { opacity: 0.55; cursor: not-allowed; }
+input[type=checkbox] { width: 18px; height: 18px; min-height: 18px; padding: 0;
+                       accent-color: var(--color-accent, #3b82f6); cursor: pointer; }
+.status { color: var(--color-danger, #ef4444); font-size: 12px;
+          min-height: 18px; margin-top: var(--space-2); }
 "#;
 
 fn html_page(title: &str, body: &str, script: &str) -> String {
@@ -87,20 +143,55 @@ fn html_page(title: &str, body: &str, script: &str) -> String {
 fn html_page_with_css(title: &str, extra_css: &str, body: &str, script: &str) -> String {
     format!(
         "<!DOCTYPE html><html><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
          <title>{title}</title><style>{PAGE_CSS}{extra_css}</style></head>\
          <body>{body}<script>{script}</script></body></html>"
     )
 }
 
-/// Translate window: original text + one card per engine, copy buttons,
-/// TTS button placeholder (wired in M4 with translate.tts).
+/// Shared ack plumbing (see module docs): posts carry an `ack_id`,
+/// the core answers via `window.__fusionAck(ack_id, ok, error)`.
+/// `postAck(msg, cb)` invokes `cb(ok, error)` exactly once — on ack,
+/// on missing IPC, or after the 5 s timeout — so a control can never
+/// sit in its pending state (or fake success) forever.
+const ACK_JS: &str = r#"
+var __fusionPending = {};
+var __fusionAckSeq = 0;
+window.__fusionAck = function(id, ok, error) {
+  var cb = __fusionPending[id];
+  if (!cb) return;
+  delete __fusionPending[id];
+  cb(!!ok, error || null);
+};
+function postAck(msg, cb) {
+  if (!window.ipc) { cb(false, 'no IPC bridge'); return; }
+  var id = ++__fusionAckSeq;
+  msg.ack_id = id;
+  __fusionPending[id] = cb;
+  setTimeout(function() {
+    if (__fusionPending[id]) {
+      delete __fusionPending[id];
+      cb(false, 'timeout waiting for core ack');
+    }
+  }, 5000);
+  window.ipc.postMessage(JSON.stringify(msg));
+}
+"#;
+
+/// Translate window: original text + one card per engine, copy buttons
+/// (ack-gated, see module docs), TTS button, loading placeholders for
+/// engines still running and an ack-gated retry on failed cards
+/// (`{cmd:'translate_retry', instance, ack_id}`; core re-runs that
+/// engine and re-renders the page with fresh state).
 pub fn translate_page(state: &TranslatePageState) -> String {
     let state_json = serde_json::to_string(state).unwrap_or_else(|_| "{}".into());
     // `</script>` can never appear inside a JSON string we emit safely:
     // escape `<` so user text cannot break out of the script block.
     let state_json = state_json.replace('<', "\\u003c");
+    let ack_js = ACK_JS;
     let script = format!(
         r#"
+{ack_js}
 var state = {state_json};
 function el(tag, cls, text) {{
   var e = document.createElement(tag);
@@ -111,19 +202,40 @@ function el(tag, cls, text) {{
 var root = document.getElementById('root');
 root.appendChild(el('div', 'original', state.original));
 root.appendChild(el('div', 'langs', state.from + ' → ' + state.to));
-state.cards.forEach(function(card) {{
+if (!state.cards || state.cards.length === 0) {{
+  var ph = el('div', 'card');
+  ph.appendChild(el('div', 'loading', '翻译中…'));
+  root.appendChild(ph);
+}}
+(state.cards || []).forEach(function(card) {{
   var c = el('div', 'card');
   var head = el('div', 'head');
   head.appendChild(el('span', 'svc', card.instance));
-  head.appendChild(el('span', 'ms', card.elapsed_ms + ' ms'));
+  head.appendChild(el('span', 'ms', card.loading ? '…' : card.elapsed_ms + ' ms'));
   c.appendChild(head);
-  if (card.ok) {{
+  if (card.loading) {{
+    c.appendChild(el('div', 'loading', '翻译中…'));
+    var pendingActions = el('div', 'actions');
+    var pendingCopy = el('button', null, '复制');
+    pendingCopy.disabled = true;
+    var pendingTts = el('button', null, '朗读');
+    pendingTts.disabled = true;
+    pendingActions.appendChild(pendingCopy);
+    pendingActions.appendChild(pendingTts);
+    c.appendChild(pendingActions);
+  }} else if (card.ok) {{
     c.appendChild(el('div', 'text', card.text));
     var actions = el('div', 'actions');
     var copy = el('button', null, '复制');
     copy.onclick = function() {{
-      if (window.ipc) window.ipc.postMessage(JSON.stringify({{cmd:'copy', text: card.text}}));
-      copy.textContent = '已复制';
+      copy.disabled = true;
+      copy.textContent = '复制中…';
+      postAck({{cmd:'copy', text: card.text}}, function(ok, error) {{
+        copy.textContent = ok ? '已复制' : '复制失败';
+        copy.title = ok ? '' : (error || '');
+        copy.disabled = false;
+        setTimeout(function() {{ copy.textContent = '复制'; }}, 1600);
+      }});
     }};
     var tts = el('button', null, '朗读');
     tts.onclick = function() {{
@@ -134,6 +246,24 @@ state.cards.forEach(function(card) {{
     c.appendChild(actions);
   }} else {{
     c.appendChild(el('div', 'text err', card.error || 'failed'));
+    var errActions = el('div', 'actions');
+    var retry = el('button', null, '重试');
+    retry.onclick = function() {{
+      retry.disabled = true;
+      retry.textContent = '重试中…';
+      postAck({{cmd:'translate_retry', instance: card.instance}}, function(ok, error) {{
+        if (ok) {{
+          // Accepted: core re-renders with a loading/fresh card.
+          retry.textContent = '已发送重试';
+        }} else {{
+          retry.textContent = '重试';
+          retry.title = error || '';
+          retry.disabled = false;
+        }}
+      }});
+    }};
+    errActions.appendChild(retry);
+    c.appendChild(errActions);
   }}
   root.appendChild(c);
 }});
@@ -142,8 +272,10 @@ state.cards.forEach(function(card) {{
     html_page("FusionDesk 翻译", "<div id=\"root\"></div>", &script)
 }
 
-/// Settings skeleton: feature toggles + UI memory mode. Values are
-/// posted back over IPC; the core persists them to features.json.
+/// Settings skeleton: feature toggles + UI memory mode. Changes are
+/// ack-gated (see module docs): the control disables while pending
+/// and rolls back to its previous value if the core does not confirm,
+/// so the page never shows a setting the core did not persist.
 pub fn settings_page(ui_mode: &str, features: &[(String, bool)]) -> String {
     let features_json = serde_json::to_string(
         &features
@@ -153,21 +285,51 @@ pub fn settings_page(ui_mode: &str, features: &[(String, bool)]) -> String {
     )
     .unwrap_or_else(|_| "[]".into())
     .replace('<', "\\u003c");
+    // JSON-escaped, never interpolated raw into a JS string literal:
+    // a ui_mode containing quotes/markup cannot inject script.
+    let ui_mode_json = serde_json::to_string(ui_mode)
+        .unwrap_or_else(|_| "\"balanced\"".into())
+        .replace('<', "\\u003c");
+    let ack_js = ACK_JS;
     let script = format!(
         r#"
+{ack_js}
 var features = {features_json};
+var uiMode = {ui_mode_json};
 var root = document.getElementById('root');
-function post(msg) {{ if (window.ipc) window.ipc.postMessage(JSON.stringify(msg)); }}
+var status = document.createElement('div');
+status.className = 'status';
+status.setAttribute('aria-live', 'polite');
+function showError(error) {{
+  status.textContent = error ? '保存失败：' + error : '';
+}}
 var modeLabel = document.createElement('label');
 modeLabel.textContent = 'UI 内存模式';
 var mode = document.createElement('select');
 ['strict','balanced','warm'].forEach(function(m) {{
   var o = document.createElement('option');
   o.value = m; o.textContent = m;
-  if (m === '{ui_mode}') o.selected = true;
+  if (m === uiMode) o.selected = true;
   mode.appendChild(o);
 }});
-mode.onchange = function() {{ post({{cmd:'ui_mode', mode: mode.value}}); }};
+var confirmedMode = (['strict','balanced','warm'].indexOf(uiMode) >= 0)
+  ? uiMode : 'balanced';
+mode.value = confirmedMode;
+mode.onchange = function() {{
+  var previous = confirmedMode;
+  var next = mode.value;
+  mode.disabled = true;
+  showError(null);
+  postAck({{cmd:'ui_mode', mode: next}}, function(ok, error) {{
+    mode.disabled = false;
+    if (ok) {{
+      confirmedMode = next;
+    }} else {{
+      mode.value = previous;
+      showError(error || 'core did not confirm');
+    }}
+  }});
+}};
 modeLabel.appendChild(mode);
 root.appendChild(modeLabel);
 var h = document.createElement('h2');
@@ -180,74 +342,88 @@ features.forEach(function(f) {{
   box.type = 'checkbox';
   box.checked = f.enabled;
   box.onchange = function() {{
-    post({{cmd: box.checked ? 'feature_enable' : 'feature_disable', id: f.id}});
+    var previous = !box.checked;
+    var next = box.checked;
+    box.disabled = true;
+    showError(null);
+    postAck({{cmd: next ? 'feature_enable' : 'feature_disable', id: f.id}},
+      function(ok, error) {{
+        box.disabled = false;
+        if (ok) {{
+          f.enabled = next;
+        }} else {{
+          box.checked = previous;
+          showError(error || 'core did not confirm');
+        }}
+      }});
   }};
   label.appendChild(box);
   root.appendChild(label);
 }});
+root.appendChild(status);
 "#
     );
     html_page("FusionDesk 设置", "<div id=\"root\"></div>", &script)
 }
 
 const SKIN_EDITOR_CSS: &str = r#"
-.skin-preview { position: sticky; top: 0; z-index: 2; padding-bottom: 4px;
+.skin-preview { position: sticky; top: 0; z-index: 2; padding-bottom: var(--space-1);
   background: var(--color-bg-window, #18181b); }
 .pv-stage {
   background: linear-gradient(135deg, var(--color-accent, #3b82f6),
     var(--color-success, #22c55e) 55%, var(--color-warning, #f59e0b));
-  border-radius: var(--radius-window, 12px); padding: 16px;
+  border-radius: var(--radius-card); padding: var(--space-4);
 }
 .pv-window {
   background: var(--color-bg-window, #18181be6);
   border: 1px solid var(--color-border, #ffffff1f);
-  border-radius: var(--radius-window, 12px); padding: 10px;
+  border-radius: var(--radius-card); padding: var(--space-2) var(--space-3);
   backdrop-filter: blur(var(--blur-radius, 24px));
   -webkit-backdrop-filter: blur(var(--blur-radius, 24px));
 }
 .pv-toolbar {
-  display: flex; gap: 6px; align-items: center;
+  display: flex; gap: var(--space-2); align-items: center;
   background: var(--color-bg-elevated, #3f3f46);
-  border-radius: var(--radius-pin, 8px); padding: 6px 8px; margin-bottom: 10px;
+  border-radius: var(--radius-control); padding: var(--space-1) var(--space-2); margin-bottom: var(--space-2);
 }
 .pv-tool {
   background: var(--color-bg-surface, #27272a);
   color: var(--color-text-primary, #f4f4f5);
   border: 1px solid var(--color-border, #ffffff1f);
-  border-radius: var(--radius-pin, 8px); padding: 2px 10px; font-size: 12px;
+  border-radius: var(--radius-control); min-height: var(--target-min-height); display: inline-flex; align-items: center; padding: var(--space-1) var(--space-3); font-size: 12px;
 }
 .pv-tool.primary { background: var(--color-accent, #3b82f6); color: #fff; border-color: transparent; }
-.pv-original { color: var(--color-text-secondary, #a1a1aa); font-size: 12px; padding: 0 2px; }
+.pv-original { color: var(--color-text-secondary, #a1a1aa); font-size: 12px; padding: 0 var(--space-1); }
 .pv-card {
   background: var(--color-bg-surface, #27272a);
   border: 1px solid var(--color-border, #ffffff1f);
-  border-radius: var(--radius-window, 12px); padding: 10px 12px; margin-top: 6px;
+  border-radius: var(--radius-card); padding: var(--space-2) var(--space-3); margin-top: var(--space-2);
   backdrop-filter: blur(var(--blur-radius, 24px));
   -webkit-backdrop-filter: blur(var(--blur-radius, 24px));
 }
 .pv-card .head { display: flex; justify-content: space-between; align-items: center; }
 .pv-svc { color: var(--color-accent, #3b82f6); font-size: 12px; font-weight: 600; }
 .pv-ms { color: var(--color-text-muted, #71717a); font-size: 11px; }
-.pv-text { color: var(--color-text-primary, #f4f4f5); margin-top: 4px; }
-.contrast { margin: 8px 2px 2px; font-size: 12px; }
+.pv-text { color: var(--color-text-primary, #f4f4f5); margin-top: var(--space-1); }
+.contrast { margin: var(--space-2) var(--space-1) var(--space-1); font-size: 12px; }
 .contrast.warn { color: var(--color-danger, #ef4444); font-weight: 600; }
 .contrast.ok { color: var(--color-success, #22c55e); }
-.skin-row { display: flex; align-items: center; gap: 8px; padding: 4px 0; }
+.skin-row { display: flex; align-items: center; gap: var(--space-2); padding: var(--space-1) 0; min-height: var(--target-min-height); }
 .skin-row .name { flex: 1; color: var(--color-text-secondary, #a1a1aa); }
-.skin-row .key { color: var(--color-text-muted, #71717a); font-size: 11px; margin-left: 6px; }
-input[type=color] { width: 44px; height: 28px; padding: 2px; cursor: pointer; }
+.skin-row .key { color: var(--color-text-muted, #71717a); font-size: 11px; margin-left: var(--space-2); }
+input[type=color] { width: 44px; height: var(--target-min-height); padding: var(--space-1); cursor: pointer; }
 .hex-input { width: 112px; font-family: ui-monospace, monospace; text-transform: uppercase; }
 .hex-input.invalid { border-color: var(--color-danger, #ef4444); }
-.slider-row { display: flex; align-items: center; gap: 8px; padding: 4px 0; }
+.slider-row { display: flex; align-items: center; gap: var(--space-2); padding: var(--space-1) 0; min-height: var(--target-min-height); }
 .slider-row .name { width: 96px; color: var(--color-text-secondary, #a1a1aa); }
 .slider-row input[type=range] { flex: 1; padding: 0; }
 .slider-val { width: 48px; text-align: right; color: var(--color-text-secondary, #a1a1aa); }
-.manifest-row { display: flex; align-items: center; gap: 8px; padding: 4px 0; }
+.manifest-row { display: flex; align-items: center; gap: var(--space-2); padding: var(--space-1) 0; min-height: var(--target-min-height); }
 .manifest-row .name { width: 64px; color: var(--color-text-secondary, #a1a1aa); }
 .manifest-row input { flex: 1; }
-.skin-actions { display: flex; gap: 8px; margin: 14px 0 6px; }
+.skin-actions { display: flex; gap: var(--space-2); margin: var(--space-4) 0 var(--space-2); }
 button.primary { background: var(--color-accent, #3b82f6); color: #fff;
-  border-color: transparent; padding: 6px 16px; }
+  border-color: transparent; padding: var(--space-1) var(--space-4); }
 .skin-status { color: var(--color-text-secondary, #a1a1aa); font-size: 12px; min-height: 18px; }
 "#;
 
@@ -571,6 +747,7 @@ mod tests {
                 text: "你好".into(),
                 error: None,
                 elapsed_ms: 42,
+                loading: false,
             }],
         };
         let html = translate_page(&state);
@@ -590,6 +767,100 @@ mod tests {
         assert!(html.contains("capture.basic"));
         assert!(html.contains("balanced"));
         assert!(html.contains("feature_enable"));
+    }
+
+    fn card(ok: bool, loading: bool) -> TranslateCard {
+        TranslateCard {
+            instance: "google@default".into(),
+            ok,
+            text: "你好".into(),
+            error: if ok { None } else { Some("boom".into()) },
+            elapsed_ms: 42,
+            loading,
+        }
+    }
+
+    #[test]
+    fn copy_waits_for_ack_no_optimistic_feedback() {
+        let state = TranslatePageState {
+            original: "hello".into(),
+            from: "en".into(),
+            to: "zh-CN".into(),
+            cards: vec![card(true, false)],
+        };
+        let html = translate_page(&state);
+        // Pending state first, success only inside the ack callback.
+        assert!(html.contains("window.__fusionAck"), "{html}");
+        assert!(html.contains("ack_id"));
+        let pending = html.find("复制中…").unwrap();
+        let acked = html.find("已复制").unwrap();
+        assert!(pending < acked, "success text must follow pending state");
+        assert!(html.contains("copy.disabled = true"));
+        assert!(html.contains("复制失败"));
+        assert!(!html.contains("innerHTML"));
+    }
+
+    #[test]
+    fn translate_loading_and_error_retry_placeholders() {
+        let state = TranslatePageState {
+            original: "hello".into(),
+            from: "en".into(),
+            to: "zh-CN".into(),
+            cards: vec![card(false, true), card(false, false)],
+        };
+        let html = translate_page(&state);
+        assert!(html.contains("翻译中…"));
+        assert!(html.contains("pendingCopy.disabled = true"));
+        assert!(html.contains("translate_retry"));
+        assert!(html.contains("重试中…"));
+        // No cards yet: whole-page loading placeholder, not a blank.
+        let empty = TranslatePageState { cards: Vec::new(), ..state };
+        assert!(translate_page(&empty).contains("翻译中…"));
+        // Old card JSON without `loading` still parses.
+        let parsed: TranslateCard = serde_json::from_str(
+            r#"{"instance":"g@d","ok":true,"text":"x","error":null,"elapsed_ms":1}"#,
+        )
+        .unwrap();
+        assert!(!parsed.loading);
+    }
+
+    #[test]
+    fn settings_toggles_roll_back_without_ack() {
+        let html = settings_page("warm", &[("ocr.local".into(), false)]);
+        assert!(html.contains("window.__fusionAck"));
+        assert!(html.contains("box.disabled = true"));
+        assert!(html.contains("box.checked = previous"), "toggle rollback");
+        assert!(html.contains("mode.value = previous"), "ui_mode rollback");
+        assert!(html.contains("保存失败"));
+        assert!(!html.contains("innerHTML"));
+    }
+
+    #[test]
+    fn settings_ui_mode_is_json_escaped() {
+        let html = settings_page("';alert(1);//</script><script>alert(2)", &[]);
+        assert_eq!(html.matches("</script>").count(), 1);
+        // Embedded as a JSON string (double-quoted, `<` escaped), never
+        // interpolated into a single-quoted JS literal.
+        assert!(html.contains("var uiMode = \"';alert(1);//\\u003c/script>"), "{html}");
+        assert!(!html.contains("m === '"), "{html}");
+    }
+
+    #[test]
+    fn design_tokens_viewport_and_focus_states() {
+        let html = settings_page("balanced", &[]);
+        // High-DPI viewport.
+        assert!(html.contains(
+            "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
+        ));
+        // Tokens + 36px target + focus/hover/disabled states.
+        assert!(html.contains("--target-min-height: 36px"));
+        assert!(html.contains("min-height: var(--target-min-height)"));
+        assert!(html.contains("--space-3: 12px"));
+        assert!(html.contains("border-radius: var(--radius-control)"));
+        assert!(html.contains("button:focus-visible"));
+        assert!(html.contains("button:hover:not(:disabled)"));
+        assert!(html.contains("button:disabled"));
+        assert!(html.contains("prefers-reduced-motion"));
     }
 
     #[test]

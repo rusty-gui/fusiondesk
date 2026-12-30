@@ -29,12 +29,23 @@ impl Default for TtsConfig {
     }
 }
 
+/// Maximum characters per utterance. Longer text is rejected
+/// explicitly (never silently truncated): a runaway caller must not
+/// queue minutes of speech or an unbounded env/stdin payload.
+pub const MAX_TTS_CHARS: usize = 2000;
+
 /// Speak text (blocking until done; callers run it on a worker thread
 /// or in the plugin worker so the UI never stalls).
 pub fn speak(text: &str, cfg: &TtsConfig) -> Result<(), String> {
     let text = text.trim();
     if text.is_empty() {
         return Err("TTS: empty text".into());
+    }
+    let chars = text.chars().count();
+    if chars > MAX_TTS_CHARS {
+        return Err(format!(
+            "TTS: text too long ({chars} chars, limit {MAX_TTS_CHARS})"
+        ));
     }
     match cfg.provider {
         TtsProvider::Sapi => speak_sapi(text, cfg),
@@ -156,6 +167,23 @@ mod tests {
     #[test]
     fn empty_text_rejected() {
         assert!(speak("  ", &TtsConfig::default()).is_err());
+    }
+
+    #[test]
+    fn overlong_text_rejected_before_provider() {
+        // Counted in chars, not bytes (CJK text included).
+        let text = "字".repeat(MAX_TTS_CHARS + 1);
+        let err = speak(&text, &TtsConfig::default()).unwrap_err();
+        assert!(err.contains("too long"), "{err}");
+        assert!(err.contains("2000"), "{err}");
+        // Exactly at the limit passes the length gate (and then fails
+        // only on platform/provider grounds off Windows).
+        #[cfg(not(windows))]
+        {
+            let text = "字".repeat(MAX_TTS_CHARS);
+            let err = speak(&text, &TtsConfig::default()).unwrap_err();
+            assert!(err.contains("Windows-only"), "{err}");
+        }
     }
 
     #[test]

@@ -82,9 +82,13 @@ fn run_ui() {
         let tokens = serde_json::to_string(&fusion_theme::default_dark()).unwrap_or_default();
         fusion_ui::pages::skin_editor_page(&tokens)
     } else if page == "settings" {
+        let cfg = FeaturesFile::load(&config_path()).unwrap_or_default();
         let features: Vec<(String, bool)> = CATALOGUE
             .iter()
-            .map(|spec| (spec.id.to_string(), spec.default_enabled))
+            .map(|spec| {
+                let enabled = cfg.features.get(spec.id).map(|c| c.enabled).unwrap_or(spec.default_enabled);
+                (spec.id.to_string(), enabled)
+            })
             .collect();
         fusion_ui::pages::settings_page(mode.as_str(), &features)
     } else {
@@ -154,8 +158,49 @@ fn handle_ui_ipc(msg: &str) {
             Err(e) => eprintln!("fusion-ui: skin export: {e}"),
         }
     } else {
-        eprintln!("fusion-ui ipc: {msg}");
+        // Unified UI command path: forward to core RPC (token-authenticated)
+        // so feature toggles / ui_mode persist through the same code path
+        // as external callers. Copy/tts are handled by core routes below.
+        let cmd = v.get("cmd").and_then(|c| c.as_str()).unwrap_or("");
+        let result = match cmd {
+            "feature_enable" | "feature_disable" => {
+                let id = v.get("id").and_then(|i| i.as_str()).unwrap_or("");
+                let action = if cmd == "feature_enable" { "enable" } else { "disable" };
+                rpc_call(&format!("/feature/{action}?id={id}"), None)
+            }
+            "ui_mode" => {
+                let mode = v.get("mode").and_then(|m| m.as_str()).unwrap_or("balanced");
+                rpc_call("/ui/mode", Some(serde_json::json!({"mode": mode})))
+            }
+            "copy" | "tts" | "translate_retry" => {
+                rpc_call("/ui/command", Some(v.clone()))
+            }
+            _ => Err(format!("unknown ui cmd {cmd}")),
+        };
+        match result {
+            Ok(resp) => eprintln!("fusion-ui ipc {cmd}: {resp}"),
+            Err(e) => eprintln!("fusion-ui ipc {cmd} failed: {e}"),
+        }
     }
+}
+
+fn rpc_call(path: &str, body: Option<serde_json::Value>) -> Result<String, String> {
+    use std::io::{Read, Write};
+    let token = rpc_token();
+    let mut stream = std::net::TcpStream::connect(rpc::RPC_ADDR)
+        .map_err(|e| format!("core rpc unreachable: {e}"))?;
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+    let req = match &body {
+        Some(b) => {
+            let text = b.to_string();
+            format!("POST {path} HTTP/1.1\r\nHost: localhost\r\nX-FusionDesk-Token: {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len())
+        }
+        None => format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nX-FusionDesk-Token: {token}\r\nConnection: close\r\n\r\n"),
+    };
+    stream.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+    let mut resp = String::new();
+    stream.read_to_string(&mut resp).map_err(|e| e.to_string())?;
+    if resp.contains(" 200 ") { Ok(resp) } else { Err(resp) }
 }
 
 fn spawn_ui(payload: serde_json::Value) -> Result<(), String> {
@@ -172,10 +217,60 @@ fn spawn_ui(payload: serde_json::Value) -> Result<(), String> {
     Ok(())
 }
 
+fn rpc_token() -> String {
+    // Per-install token beside the config; external callers (Pot compat,
+    // SnipDo) read it from there and send X-FusionDesk-Token.
+    let dir = config_path().parent().map(|p| p.to_path_buf()).unwrap_or_default();
+    let path = dir.join("rpc-token");
+    if let Ok(t) = std::fs::read_to_string(&path) {
+        let t = t.trim().to_string();
+        if t.len() >= 32 { return t; }
+    }
+    let mut buf = [0u8; 24];
+    let filled = std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| { use std::io::Read; f.read_exact(&mut buf) })
+        .is_ok();
+    if !filled {
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0) ^ (std::process::id() as u128) << 64;
+        for (i, b) in buf.iter_mut().enumerate() {
+            *b = (seed >> ((i % 16) * 8)) as u8 ^ (i as u8).wrapping_mul(167);
+        }
+    }
+    let token: String = buf.iter().map(|b| format!("{b:02x}")).collect();
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::write(&path, &token);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    token
+}
+
+fn persist_features(manager: &FeatureManager, profile: Option<&str>, theme: Option<&str>) {
+    let path = config_path();
+    let mut cfg = FeaturesFile::load(&path).unwrap_or_default();
+    for (id, entry) in &manager.entries {
+        let c = cfg.features.entry(id.to_string()).or_insert_with(|| {
+            fusion_core::features::FeatureConfig { enabled: false, hotkey: None, installed: false }
+        });
+        c.enabled = entry.state != fusion_core::features::FeatureState::Disabled;
+    }
+    if let Some(p) = profile { cfg.memory_profile = p.to_string(); }
+    if let Some(t) = theme { cfg.theme_id = t.to_string(); }
+    if let Err(e) = cfg.save(&path) {
+        eprintln!("fusion-core: persist features: {e}");
+    }
+}
+
 fn run_core() {
+    let _ = rpc::EXPECTED_TOKEN.set(rpc_token());
     let cfg = FeaturesFile::load(&config_path()).unwrap_or_default();
     let manager = Arc::new(Mutex::new(FeatureManager::from_config(&cfg)));
-    let _guard = fusion_core::platform::WorkerGuard::new().ok();
+    let guard = std::sync::Arc::new(fusion_core::platform::WorkerGuard::new().ok());
 
     // Theme broadcast skeleton (M2): version bumps on /theme/set; workers
     // learn it via IPC ThemeUpdated events (proto) — transport lands with
@@ -201,6 +296,7 @@ fn run_core() {
         ));
         let rx = fusion_core::platform::win_native::start(bindings);
         let mgr_events = manager.clone();
+        let guard_events = guard.clone();
         std::thread::spawn(move || {
             use fusion_core::platform::win_native::NativeEvent;
             for ev in rx {
@@ -211,12 +307,14 @@ fn run_core() {
                 };
                 if start_capture {
                     let mut m = mgr_events.lock().unwrap();
-                    if m.ensure_ready("capture.basic").is_ok()
-                        && !m.worker_pids.contains_key(&WorkerKind::Capture)
-                    {
+                    m.reap_dead_workers();
+                    // Fresh capture every time; an existing pin process
+                    // does not block a new capture (reentrant pin).
+                    if m.ensure_ready("capture.basic").is_ok() {
                         match fusion_core::platform::spawn_worker(WorkerKind::Capture) {
                             Ok(child) => {
-                                m.worker_pids.insert(WorkerKind::Capture, child.id());
+                                if let Some(g) = guard_events.as_ref() { let _ = g.adopt(&child); }
+                                m.track_worker(WorkerKind::Capture, child);
                             }
                             Err(e) => eprintln!("fusion-core: spawn capture: {e}"),
                         }
@@ -228,9 +326,10 @@ fn run_core() {
                         std::thread::spawn(|| {
                             use std::io::{Read, Write};
                             if let Ok(mut s) = std::net::TcpStream::connect(rpc::RPC_ADDR) {
-                                let _ = s.write_all(
-                                    b"GET /selection_translate HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
-                                );
+                                let token = rpc::EXPECTED_TOKEN.get().cloned().unwrap_or_default();
+                                let _ = s.write_all(format!(
+                                    "GET /selection_translate HTTP/1.1\r\nHost: localhost\r\nX-FusionDesk-Token: {token}\r\nConnection: close\r\n\r\n"
+                                ).as_bytes());
                                 let mut buf = String::new();
                                 let _ = s.read_to_string(&mut buf);
                             }
@@ -242,6 +341,7 @@ fn run_core() {
                         eprintln!("fusion-core: hotkey {feature}");
                     }
                 } else if ev == NativeEvent::TrayExit {
+                    mgr_events.lock().unwrap().kill_all_workers();
                     std::process::exit(0);
                 }
             }
@@ -251,6 +351,7 @@ fn run_core() {
     let plugin = Arc::new(fusion_core::plugin_client::PluginClient::new());
     let mgr = manager.clone();
     let plugin_rpc = plugin.clone();
+    let guard_rpc = guard.clone();
     let handler: Arc<rpc::Handler> = Arc::new(Box::new(move |req: &Request| {
         match req.path.as_str() {
             "/health" => (
@@ -278,43 +379,43 @@ fn run_core() {
             }
             "/feature/enable" | "/feature/disable" => {
                 let Some(id) = rpc::query_param(&req.query, "id") else {
-                    return (400, "{\"error\":\"missing ?id=\"}".into());
+                    return (400, serde_json::json!({"error": "missing ?id="}).to_string());
                 };
                 let mut m = mgr.lock().unwrap();
                 let result = if req.path.ends_with("enable") {
-                    m.enable(id).map(|_| Vec::new())
+                    m.enable(&id).map(|_| Vec::new())
                 } else {
-                    m.disable(id)
+                    m.disable(&id)
                 };
                 match result {
-                    Ok(_) => (200, format!("{{\"ok\":true,\"id\":\"{id}\"}}")),
-                    Err(e) => (400, format!("{{\"error\":\"{e}\"}}")),
+                    Ok(_) => {
+                        persist_features(&m, None, None);
+                        (200, serde_json::json!({"ok": true, "id": id}).to_string())
+                    }
+                    Err(e) => (400, serde_json::json!({"error": e.to_string()}).to_string()),
                 }
             }
             "/capture" => {
                 let mut m = mgr.lock().unwrap();
+                m.reap_dead_workers();
                 match m.ensure_ready("capture.basic") {
-                    Ok(_) => {
-                        if m.worker_pids.contains_key(&WorkerKind::Capture) {
-                            (200, "{\"ok\":true,\"already_running\":true}".into())
-                        } else {
-                            match fusion_core::platform::spawn_worker(WorkerKind::Capture) {
-                                Ok(child) => {
-                                    let pid = child.id();
-                                    m.worker_pids.insert(WorkerKind::Capture, pid);
-                                    (200, format!("{{\"ok\":true,\"pid\":{pid}}}"))
-                                }
-                                Err(e) => (500, format!("{{\"error\":\"{e}\"}}")),
-                            }
+                    Ok(_) => match fusion_core::platform::spawn_worker(WorkerKind::Capture) {
+                        Ok(child) => {
+                            let pid = child.id();
+                            if let Some(g) = guard_rpc.as_ref() { let _ = g.adopt(&child); }
+                            m.track_worker(WorkerKind::Capture, child);
+                            (200, serde_json::json!({"ok": true, "pid": pid}).to_string())
                         }
-                    }
-                    Err(e) => (400, format!("{{\"error\":\"{e}\"}}")),
+                        Err(e) => (500, serde_json::json!({"error": e.to_string()}).to_string()),
+                    },
+                    Err(e) => (400, serde_json::json!({"error": e.to_string()}).to_string()),
                 }
             }
             "/theme/set" => {
                 // M1: validate + compile tokens to CSS vars; broadcasting to
                 // workers lands with capture/ui in M2/M3.
-                let dark = rpc::query_param(&req.query, "id") != Some("default-light");
+                let theme_id = rpc::query_param(&req.query, "id").unwrap_or_else(|| "default-dark".into());
+                let dark = theme_id != "default-light";
                 let tokens = if dark {
                     fusion_theme::default_dark()
                 } else {
@@ -322,6 +423,7 @@ fn run_core() {
                 };
                 match fusion_theme::validate(&tokens) {
                     Ok(()) => {
+                        persist_features(&mgr.lock().unwrap(), None, Some(&theme_id));
                         let version = tv.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
                         (
                             200,
@@ -351,10 +453,10 @@ fn run_core() {
             "/selection_translate" => {
                 let payload = serde_json::json!({
                     "cmd": "selection_translate",
-                    "from": rpc::query_param(&req.query, "from").unwrap_or("auto"),
-                    "to": rpc::query_param(&req.query, "to").unwrap_or("zh-CN"),
+                    "from": rpc::query_param(&req.query, "from").unwrap_or_else(|| "auto".into()),
+                    "to": rpc::query_param(&req.query, "to").unwrap_or_else(|| "zh-CN".into()),
                 });
-                match plugin_rpc.request(&payload) {
+                match plugin_rpc.request_idempotent(&payload, false) {
                     Ok(resp) => {
                         // Show the translate window when we have outcomes.
                         if resp.get("outcomes").is_some() {
@@ -391,14 +493,51 @@ fn run_core() {
                 }
             }
             "/input_translate" => {
-                match spawn_ui(serde_json::json!({"page": "settings", "ui_mode": "balanced"})) {
+                match spawn_ui(serde_json::json!({"page": "translate", "ui_mode": "balanced", "state": {"original": "", "from": "auto", "to": "zh-CN", "cards": []}})) {
                     Ok(()) => (200, "{\"ok\":true}".into()),
                     Err(e) => (500, format!("{{\"error\":\"{e}\"}}")),
                 }
             }
+            "/ui/mode" => {
+                let body: serde_json::Value =
+                    serde_json::from_str(&req.body).unwrap_or_else(|_| serde_json::json!({}));
+                let mode = body.get("mode").and_then(|m| m.as_str()).unwrap_or("balanced");
+                if !["strict", "balanced", "warm"].contains(&mode) {
+                    return (400, serde_json::json!({"error": "invalid ui mode"}).to_string());
+                }
+                persist_features(&mgr.lock().unwrap(), Some(mode), None);
+                (200, serde_json::json!({"ok": true, "mode": mode}).to_string())
+            }
+            "/ui/command" => {
+                // copy / tts / translate_retry from the WebView. Copy uses
+                // the platform clipboard on Windows; elsewhere it is an
+                // explicit error (never a fake success). TTS forwards to
+                // the OCR worker's tts command via a one-shot role spawn
+                // is deferred; report honestly.
+                let body: serde_json::Value =
+                    serde_json::from_str(&req.body).unwrap_or_else(|_| serde_json::json!({}));
+                let cmd = body.get("cmd").and_then(|c| c.as_str()).unwrap_or("");
+                match cmd {
+                    "copy" => {
+                        let text = body.get("text").and_then(|t| t.as_str()).unwrap_or("");
+                        match copy_text_to_clipboard(text) {
+                            Ok(()) => (200, serde_json::json!({"ok": true}).to_string()),
+                            Err(e) => (500, serde_json::json!({"ok": false, "error": e}).to_string()),
+                        }
+                    }
+                    "tts" => {
+                        let text = body.get("text").and_then(|t| t.as_str()).unwrap_or("");
+                        match fusion_ocr::tts::speak(text, &fusion_ocr::tts::TtsConfig::default()) {
+                            Ok(()) => (200, serde_json::json!({"ok": true}).to_string()),
+                            Err(e) => (500, serde_json::json!({"ok": false, "error": e}).to_string()),
+                        }
+                    }
+                    _ => (501, serde_json::json!({"ok": false, "error": "not_implemented", "cmd": cmd}).to_string()),
+                }
+            }
             _ => (
                 501,
-                "{\"error\":\"unknown route\"}".into(),
+                serde_json::json!({"error": "not_implemented", "route": req.path}).to_string(),
             ),
         }
     }));
@@ -412,5 +551,47 @@ fn run_core() {
             eprintln!("fusion-core: cannot bind {}: {e}", rpc::RPC_ADDR);
             std::process::exit(1);
         }
+    }
+}
+
+fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        // CF_UNICODETEXT via Win32; allocate first, only then empty the
+        // clipboard so a failure never destroys the user's content.
+        use windows_sys::Win32::Foundation::HGLOBAL;
+        use windows_sys::Win32::System::DataExchange::{
+            CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+        };
+        use windows_sys::Win32::System::Memory::{
+            GlobalAlloc, GlobalFree, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
+        };
+        const CF_UNICODETEXT: u32 = 13;
+        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            let h: HGLOBAL = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2);
+            if h.is_null() { return Err("GlobalAlloc failed".into()); }
+            let ptr = GlobalLock(h) as *mut u16;
+            if ptr.is_null() { GlobalFree(h); return Err("GlobalLock failed".into()); }
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+            GlobalUnlock(h);
+            if OpenClipboard(std::ptr::null_mut()) == 0 {
+                GlobalFree(h);
+                return Err("OpenClipboard failed".into());
+            }
+            EmptyClipboard();
+            let ok = SetClipboardData(CF_UNICODETEXT, h as *mut core::ffi::c_void);
+            CloseClipboard();
+            if ok.is_null() {
+                GlobalFree(h);
+                return Err("SetClipboardData failed".into());
+            }
+            Ok(())
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = text;
+        Err("clipboard copy is Windows-only in this build".into())
     }
 }
