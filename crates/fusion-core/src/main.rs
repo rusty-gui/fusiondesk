@@ -559,12 +559,12 @@ fn copy_text_to_clipboard(text: &str) -> Result<(), String> {
     {
         // CF_UNICODETEXT via Win32; allocate first, only then empty the
         // clipboard so a failure never destroys the user's content.
-        use windows_sys::Win32::Foundation::HGLOBAL;
+        use windows_sys::Win32::Foundation::{GlobalFree, HGLOBAL};
         use windows_sys::Win32::System::DataExchange::{
             CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
         };
         use windows_sys::Win32::System::Memory::{
-            GlobalAlloc, GlobalFree, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
+            GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
         };
         const CF_UNICODETEXT: u32 = 13;
         let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
