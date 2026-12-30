@@ -8,6 +8,3 @@ description = "FusionDesk shared protocol: IPC frame header, SHM image header, f
 
 [dependencies]
 serde = { workspace = true }
-
-[dev-dependencies]
-serde_json = { workspace = true }

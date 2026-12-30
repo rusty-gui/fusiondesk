@@ -19,6 +19,70 @@ pub struct FrameBuffer {
     pub pixels: Vec<u8>,
 }
 
+pub const MAX_FRAME_PIXELS: u64 = 64 * 1024 * 1024;
+
+/// Decode a 24/32-bit BMP (as produced by FrameBuffer::to_bmp_bytes).
+/// Header claims are validated against the actual byte length and the
+/// [`MAX_FRAME_PIXELS`] cap *before* allocating the frame, so a tiny
+/// crafted header cannot force a multi-GB allocation.
+pub fn frame_from_bmp(bytes: &[u8]) -> Result<FrameBuffer, String> {
+    if bytes.len() < 54 || &bytes[0..2] != b"BM" {
+        return Err("not a BMP".into());
+    }
+    let data_off = u32::from_le_bytes(bytes[10..14].try_into().unwrap()) as usize;
+    let width = i32::from_le_bytes(bytes[18..22].try_into().unwrap());
+    let height_raw = i32::from_le_bytes(bytes[22..26].try_into().unwrap());
+    let bpp = u16::from_le_bytes(bytes[28..30].try_into().unwrap());
+    if width <= 0 || height_raw == 0 || !(bpp == 24 || bpp == 32) {
+        return Err(format!("unsupported BMP {width}x{height_raw} {bpp}bpp"));
+    }
+    let height = height_raw.unsigned_abs();
+    let top_down = height_raw < 0;
+    let pixels = width as u64 * height as u64;
+    if pixels > MAX_FRAME_PIXELS {
+        return Err(format!(
+            "BMP {width}x{height} is {pixels} pixels, over the {MAX_FRAME_PIXELS} pixel limit"
+        ));
+    }
+    let row_bytes = ((width as usize * bpp as usize + 31) / 32) * 4;
+    let needed = row_bytes
+        .checked_mul(height as usize)
+        .and_then(|n| data_off.checked_add(n))
+        .ok_or("BMP size overflow")?;
+    if data_off < 54 || needed > bytes.len() {
+        return Err(format!(
+            "BMP truncated: {width}x{height} {bpp}bpp needs {needed} bytes, got {}",
+            bytes.len()
+        ));
+    }
+    let mut frame = FrameBuffer::new(width as u32, height);
+    for row in 0..height as usize {
+        let src_row = if top_down {
+            row
+        } else {
+            height as usize - 1 - row
+        };
+        let src = data_off + src_row * row_bytes;
+        for x in 0..width as usize {
+            let o = src + x * (bpp as usize / 8);
+            if o + 2 >= bytes.len() {
+                return Err("BMP truncated".into());
+            }
+            let a = if bpp == 32 && o + 3 < bytes.len() {
+                bytes[o + 3]
+            } else {
+                255
+            };
+            frame.set_pixel(
+                x as u32,
+                row as u32,
+                [bytes[o], bytes[o + 1], bytes[o + 2], a],
+            );
+        }
+    }
+    Ok(frame)
+}
+
 impl FrameBuffer {
     /// Zero-filled (transparent black) buffer with tight stride.
     pub fn new(width: u32, height: u32) -> Self {
@@ -44,7 +108,9 @@ impl FrameBuffer {
                 width as usize * 4
             ));
         }
-        let need = stride * height as usize;
+        let need = stride
+            .checked_mul(height as usize)
+            .ok_or("frame size overflow")?;
         if pixels.len() < need {
             return Err(format!(
                 "pixel buffer too small: {} bytes, need {need}",

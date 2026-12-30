@@ -183,8 +183,28 @@ pub mod win_native {
     static SENDER: Mutex<Option<Sender<NativeEvent>>> = Mutex::new(None);
     static ID_TO_FEATURE: Mutex<Option<HashMap<i32, String>>> = Mutex::new(None);
 
+    pub static ACTIONS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    pub static RECORDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    pub static SOURCE: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+    const MENU: [(&str, &str); 11] = [
+        ("pin.static", "Pin clipboard"),
+        ("pin.live_window", "Live preview of active window"),
+        ("ocr.local", "Recognize screen text"),
+        ("translate.screenshot", "Translate screen text (online)"),
+        ("record.screen", "Record desktop (silent MP4)"),
+        ("privacy.auto_mosaic", "Mask sensitive text and pin"),
+        ("skin", "Skin editor"),
+        ("ocr.qrcode", "Scan QR or barcode"),
+        ("capture.scroll", "Scrolling screenshot"),
+        ("translate.clipboard", "Translate clipboard text…"),
+        ("record.region", "Record selected region…"),
+    ];
     const WM_TRAY: u32 = 0x8001; // WM_APP + 1
     const IDM_CAPTURE: usize = 1001;
+    const IDM_CONFIG: usize = 1003;
+    const IDM_INPUT: usize = 1004;
+    pub static TRANSLATE_ENABLED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
     const IDM_EXIT: usize = 1002;
 
     fn send(ev: NativeEvent) {
@@ -204,10 +224,89 @@ pub mod win_native {
         rx
     }
 
+    type Bindings = Vec<(String, String)>;
+    pub static CAPTURE_ENABLED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+    static REGISTERED: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+    pub fn registered(id: &str, k: &str) -> bool {
+        REGISTERED
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(a, b)| a == id && b == k)
+    }
+    static PENDING: Mutex<Option<Bindings>> = Mutex::new(None);
+    static WINDOW: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+    const WM_REBIND: u32 = 0x8002;
+
+    pub fn refresh(bindings: Bindings) {
+        *PENDING.lock().unwrap() = Some(bindings);
+        let hwnd = WINDOW.load(std::sync::atomic::Ordering::SeqCst);
+        if hwnd != 0 {
+            unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::SendMessageTimeoutW(
+                    hwnd as _,
+                    WM_REBIND,
+                    0,
+                    0,
+                    2,
+                    1500,
+                    std::ptr::null_mut(),
+                );
+            }
+        }
+    }
+
+    unsafe fn apply_pending(hwnd: windows_sys::Win32::Foundation::HWND) {
+        if let Some(bindings) = PENDING.lock().unwrap().take() {
+            install(hwnd, bindings);
+        }
+    }
+
+    unsafe fn install(hwnd: windows_sys::Win32::Foundation::HWND, bindings: Bindings) {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey, UnregisterHotKey};
+        if let Some(old) = ID_TO_FEATURE.lock().unwrap().take() {
+            for id in old.keys() {
+                UnregisterHotKey(hwnd, *id);
+            }
+        }
+        // Global hotkeys for enabled features.
+        let mut id_map: HashMap<i32, String> = HashMap::new();
+        for (i, (feature, chord_str)) in bindings.iter().enumerate() {
+            match crate::hotkey::parse_chord(chord_str) {
+                Ok(chord) => {
+                    let id = 0x1000 + i as i32;
+                    let ok = RegisterHotKey(
+                        hwnd,
+                        id,
+                        chord.modifiers | crate::hotkey::MOD_NOREPEAT,
+                        chord.vk,
+                    );
+                    if ok != 0 {
+                        id_map.insert(id, feature.clone());
+                    } else {
+                        eprintln!(
+                            "fusion-core: RegisterHotKey failed for {feature} ({chord_str}), \
+                             another app may own it"
+                        );
+                    }
+                }
+                Err(e) => eprintln!("fusion-core: bad hotkey for {feature}: {e}"),
+            }
+        }
+        *REGISTERED.lock().unwrap() = bindings
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| id_map.contains_key(&(0x1000 + *i as i32)))
+            .map(|(_, pair)| pair)
+            .collect();
+        *ID_TO_FEATURE.lock().unwrap() = Some(id_map);
+    }
+
     unsafe fn run(bindings: Vec<(String, String)>) {
         use windows_sys::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
         use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-        use windows_sys::Win32::UI::Input::KeyboardAndMouse::RegisterHotKey;
+
         use windows_sys::Win32::UI::Shell::{
             Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
         };
@@ -229,10 +328,19 @@ pub mod win_native {
                 WM_DESTROY, WM_HOTKEY, WM_RBUTTONUP,
             };
             match msg {
+                WM_REBIND => {
+                    unsafe {
+                        apply_pending(hwnd);
+                    }
+                    0
+                }
                 WM_HOTKEY => {
                     if let Ok(guard) = ID_TO_FEATURE.lock() {
                         if let Some(map) = guard.as_ref() {
                             if let Some(feature) = map.get(&(wparam as i32)) {
+                                if feature == "pin.live_window" {
+                                    SOURCE.store(unsafe{windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow()} as isize,std::sync::atomic::Ordering::SeqCst);
+                                }
                                 send(NativeEvent::Hotkey(feature.clone()));
                             }
                         }
@@ -240,12 +348,48 @@ pub mod win_native {
                     0
                 }
                 WM_TRAY => {
+                    if lparam as u32 == 0x202 {
+                        send(NativeEvent::Hotkey("config".into()));
+                    }
                     if lparam as u32 == WM_RBUTTONUP {
                         unsafe {
+                            SOURCE.store(
+                                windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow()
+                                    as isize,
+                                std::sync::atomic::Ordering::SeqCst,
+                            );
                             let menu = CreatePopupMenu();
                             let capture: Vec<u16> = "Capture\0".encode_utf16().collect();
                             let exit: Vec<u16> = "Exit FusionDesk\0".encode_utf16().collect();
-                            AppendMenuW(menu, MF_STRING, IDM_CAPTURE, capture.as_ptr());
+                            if CAPTURE_ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
+                                AppendMenuW(menu, MF_STRING, IDM_CAPTURE, capture.as_ptr());
+                            }
+                            if TRANSLATE_ENABLED.load(std::sync::atomic::Ordering::Relaxed) {
+                                let input: Vec<u16> = "Translate text\0".encode_utf16().collect();
+                                AppendMenuW(menu, MF_STRING, IDM_INPUT, input.as_ptr());
+                            }
+                            let flags = ACTIONS.load(std::sync::atomic::Ordering::SeqCst);
+                            for (index, (_, name)) in MENU.iter().enumerate() {
+                                if flags & (1 << index) == 0 {
+                                    continue;
+                                }
+                                if index == 10
+                                    && RECORDING.load(std::sync::atomic::Ordering::SeqCst)
+                                {
+                                    continue;
+                                }
+                                let label = if index == 4
+                                    && RECORDING.load(std::sync::atomic::Ordering::SeqCst)
+                                {
+                                    "Stop recording"
+                                } else {
+                                    *name
+                                };
+                                let wide: Vec<_> = label.encode_utf16().chain([0]).collect();
+                                AppendMenuW(menu, MF_STRING, 1100 + index, wide.as_ptr());
+                            }
+                            let config: Vec<u16> = "Settings\0".encode_utf16().collect();
+                            AppendMenuW(menu, MF_STRING, IDM_CONFIG, config.as_ptr());
                             AppendMenuW(menu, MF_STRING, IDM_EXIT, exit.as_ptr());
                             let mut pt: POINT = std::mem::zeroed();
                             GetCursorPos(&mut pt);
@@ -266,6 +410,9 @@ pub mod win_native {
                 }
                 WM_COMMAND => {
                     match wparam {
+                        1100..=1110 => send(NativeEvent::Hotkey(MENU[wparam - 1100].0.to_owned())),
+                        IDM_CONFIG => send(NativeEvent::Hotkey("config".into())),
+                        IDM_INPUT => send(NativeEvent::Hotkey("input".into())),
                         IDM_CAPTURE => send(NativeEvent::TrayCapture),
                         IDM_EXIT => {
                             send(NativeEvent::TrayExit);
@@ -318,31 +465,9 @@ pub mod win_native {
             return;
         }
 
-        // Global hotkeys for enabled features.
-        let mut id_map: HashMap<i32, String> = HashMap::new();
-        for (i, (feature, chord_str)) in bindings.iter().enumerate() {
-            match crate::hotkey::parse_chord(chord_str) {
-                Ok(chord) => {
-                    let id = 0xF000 + i as i32;
-                    let ok = RegisterHotKey(
-                        hwnd,
-                        id,
-                        chord.modifiers | crate::hotkey::MOD_NOREPEAT,
-                        chord.vk,
-                    );
-                    if ok != 0 {
-                        id_map.insert(id, feature.clone());
-                    } else {
-                        eprintln!(
-                            "fusion-core: RegisterHotKey failed for {feature} ({chord_str}), \
-                             another app may own it"
-                        );
-                    }
-                }
-                Err(e) => eprintln!("fusion-core: bad hotkey for {feature}: {e}"),
-            }
-        }
-        *ID_TO_FEATURE.lock().unwrap() = Some(id_map);
+        WINDOW.store(hwnd as isize, std::sync::atomic::Ordering::SeqCst);
+        install(hwnd, bindings);
+        apply_pending(hwnd);
 
         // Tray icon.
         let mut nid: NOTIFYICONDATAW = std::mem::zeroed();
@@ -351,7 +476,10 @@ pub mod win_native {
         nid.uID = 1;
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         nid.uCallbackMessage = WM_TRAY;
-        nid.hIcon = LoadIconW(std::ptr::null_mut(), IDI_APPLICATION);
+        nid.hIcon = LoadIconW(hinstance, 101usize as _);
+        if nid.hIcon.is_null() {
+            nid.hIcon = LoadIconW(std::ptr::null_mut(), IDI_APPLICATION);
+        }
         let tip: Vec<u16> = "FusionDesk\0".encode_utf16().collect();
         nid.szTip[..tip.len().min(128)].copy_from_slice(&tip[..tip.len().min(128)]);
         Shell_NotifyIconW(NIM_ADD, &nid);

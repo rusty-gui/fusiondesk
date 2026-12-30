@@ -220,6 +220,7 @@ fn validate_entry_name(name: &str) -> Result<(), FskinError> {
     if name.is_empty()
         || name.len() > 256
         || name.contains('\\')
+        || name.contains(':')
         || name.starts_with('/')
         || name.chars().any(|c| c.is_control())
         // Windows drive letter, e.g. "C:/evil" or "C:evil".
@@ -491,7 +492,7 @@ pub fn import_fskin(bytes: &[u8]) -> Result<SkinPackage, FskinError> {
         }
 
         validate_entry_name(&name)?;
-        if seen.contains(&name) {
+        if seen.iter().any(|other| other.eq_ignore_ascii_case(&name)) {
             return Err(FskinError::DuplicateFile(name));
         }
         seen.push(name.clone());

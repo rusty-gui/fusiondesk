@@ -17,15 +17,16 @@
 //! The worker process exits after an idle TTL so the OS reclaims 100%
 //! of its memory (architecture §1.2/§6).
 
+pub mod barcode;
 pub mod cloud;
 pub mod mosaic;
 pub mod ppocr;
 pub mod select;
 pub mod sidecar;
 pub mod tts;
-pub mod worker;
 #[cfg(windows)]
 pub mod windows_ocr;
+pub mod worker;
 
 use fusion_capture::image::FrameBuffer;
 use fusion_capture::selection::Rect;
@@ -40,7 +41,12 @@ pub struct RectSer {
 }
 impl From<Rect> for RectSer {
     fn from(r: Rect) -> Self {
-        Self { x: r.x, y: r.y, width: r.width, height: r.height }
+        Self {
+            x: r.x,
+            y: r.y,
+            width: r.width,
+            height: r.height,
+        }
     }
 }
 impl From<RectSer> for Rect {
@@ -151,11 +157,11 @@ pub fn recognize_tiered(frame: &FrameBuffer, cfg: &OcrConfig) -> Result<OcrOutco
         let result: Result<Vec<OcrLine>, String> = match tier {
             Tier::System => system_recognize(frame, &cfg.language),
             Tier::PpOcr => sidecar::recognize(frame, &cfg.sidecar),
-            Tier::Cloud if !cfg.allow_cloud_fallback => Err(
-                "cloud OCR skipped: allow_cloud_fallback is false \
+            Tier::Cloud if !cfg.allow_cloud_fallback => {
+                Err("cloud OCR skipped: allow_cloud_fallback is false \
                  (explicit opt-in required before any image leaves this machine)"
-                    .into(),
-            ),
+                    .into())
+            }
             Tier::Cloud => cloud::recognize(frame, &cfg.cloud),
         };
         let elapsed_ms = tier_started.elapsed().as_millis() as u64;

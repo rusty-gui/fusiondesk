@@ -599,7 +599,7 @@ fn mp4_command(cfg: &RecordConfig, enc: HwEncoder, attempt: usize, total: usize)
         "-pix_fmt".into(),
         "yuv420p".into(),
         "-movflags".into(),
-        "+faststart".into(),
+        "+frag_keyframe+empty_moov".into(),
         cfg.output_path.clone(),
     ]);
     FfmpegCommand {
@@ -920,6 +920,7 @@ mod tests {
                 "{j}"
             );
             assert!(j.contains("-pix_fmt yuv420p"));
+            assert!(j.contains("-movflags +frag_keyframe+empty_moov"));
             assert!(j.ends_with("out.mp4"));
         }
         // Odd dimensions get a pad filter for yuv420p.
@@ -1014,4 +1015,14 @@ mod tests {
         };
         assert!(plan_recording(&bad2).is_err());
     }
+}
+
+pub fn verify_binary(path: &std::path::Path, expected: &str) -> Result<(), String> {
+    let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut hash = Sha256::new();
+    std::io::copy(&mut file, &mut hash).map_err(|e| e.to_string())?;
+    if !format!("{:x}", hash.finalize()).eq_ignore_ascii_case(expected.trim()) {
+        return Err("FFmpeg integrity mismatch".into());
+    }
+    Ok(())
 }

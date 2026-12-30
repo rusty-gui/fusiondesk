@@ -27,9 +27,8 @@
 
 use fusion_capture::image::FrameBuffer;
 use memmap2::MmapMut;
-use std::fs::OpenOptions;
+
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Rows per canvas tile.
 pub const TILE_ROWS: u32 = 2048;
@@ -318,7 +317,7 @@ pub fn find_offset(
 
 enum Tile {
     Mem(Vec<u8>),
-    Spilled { path: PathBuf, mmap: MmapMut },
+    Spilled { mmap: MmapMut },
 }
 
 impl Tile {
@@ -335,8 +334,6 @@ impl Tile {
         }
     }
 }
-
-static SPILL_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Append-only tall canvas. Rows are tight BGRA (`width * 4` bytes).
 /// At most `max_mem_tiles` tiles live in RAM; older tiles are written
@@ -356,7 +353,10 @@ pub struct TileCanvas {
 
 impl TileCanvas {
     pub fn new(width: u32) -> Self {
-        Self::with_limits(width, TILE_ROWS, MAX_MEM_TILES, None)
+        let row_bytes = (width.max(1) as usize).saturating_mul(4);
+        let rows = ((32 << 20) / row_bytes).clamp(1, TILE_ROWS as usize);
+        let tiles = ((32 << 20) / (rows * row_bytes)).clamp(1, MAX_MEM_TILES);
+        Self::with_limits(width, rows as u32, tiles, None)
     }
 
     /// Custom limits — mainly so tests can exercise spill with small
@@ -406,35 +406,18 @@ impl TileCanvas {
         self.tile_rows as usize * self.row_bytes()
     }
 
-    fn spill_path(&mut self, tile_index: usize) -> Result<PathBuf, String> {
-        if self.spill_dir.is_none() {
-            let n = SPILL_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let dir =
-                std::env::temp_dir().join(format!("fusion-media-spill-{}-{n}", std::process::id()));
-            std::fs::create_dir_all(&dir).map_err(|e| format!("spill dir: {e}"))?;
-            self.spill_dir = Some(dir);
-        }
-        Ok(self
-            .spill_dir
-            .as_ref()
-            .unwrap()
-            .join(format!("tile_{tile_index}.raw")))
-    }
-
     /// Move the oldest in-RAM tile to an mmap-backed temp file.
     fn spill_oldest(&mut self) -> Result<(), String> {
         let Some(idx) = self.tiles.iter().position(|t| matches!(t, Tile::Mem(_))) else {
             return Ok(());
         };
         let cap = self.tile_capacity_bytes();
-        let path = self.spill_path(idx)?;
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&path)
-            .map_err(|e| format!("spill file {}: {e}", path.display()))?;
+        // Unnamed temporary files are reclaimed even when a worker is killed.
+        let file = match self.spill_dir.as_ref() {
+            Some(dir) => tempfile::tempfile_in(dir),
+            None => tempfile::tempfile(),
+        }
+        .map_err(|e| format!("spill file: {e}"))?;
         file.set_len(cap as u64)
             .map_err(|e| format!("spill size: {e}"))?;
         // SAFETY: file was just created/truncated by us, sized to the
@@ -442,22 +425,21 @@ impl TileCanvas {
         // dropped before the file is removed (see Drop / truncate).
         let mut mmap =
             unsafe { MmapMut::map_mut(&file) }.map_err(|e| format!("spill mmap: {e}"))?;
-        let old = std::mem::replace(&mut self.tiles[idx], Tile::Mem(Vec::new()));
-        if let Tile::Mem(bytes) = old {
-            mmap[..bytes.len()].copy_from_slice(&bytes);
+        if let Tile::Mem(bytes) = &self.tiles[idx] {
+            mmap[..bytes.len()].copy_from_slice(bytes);
         }
         mmap.flush().map_err(|e| format!("spill flush: {e}"))?;
-        self.tiles[idx] = Tile::Spilled { path, mmap };
+        self.tiles[idx] = Tile::Spilled { mmap };
         Ok(())
     }
 
     fn start_tile(&mut self) -> Result<(), String> {
+        while self.mem_tile_count() >= self.max_mem_tiles {
+            self.spill_oldest()?;
+        }
         self.tiles
             .push(Tile::Mem(Vec::with_capacity(self.tile_capacity_bytes())));
         self.last_used = 0;
-        while self.mem_tile_count() > self.max_mem_tiles {
-            self.spill_oldest()?;
-        }
         Ok(())
     }
 
@@ -526,12 +508,7 @@ impl TileCanvas {
             return;
         }
         let keep_tiles = ((height - 1) / self.tile_rows + 1) as usize;
-        while self.tiles.len() > keep_tiles {
-            if let Some(Tile::Spilled { path, mmap }) = self.tiles.pop() {
-                drop(mmap);
-                let _ = std::fs::remove_file(path);
-            }
-        }
+        self.tiles.truncate(keep_tiles);
         self.last_used = height - (keep_tiles as u32 - 1) * self.tile_rows;
         self.height = height;
     }
@@ -568,20 +545,6 @@ impl TileCanvas {
                 .expect("export target sized to canvas");
         }
         out
-    }
-}
-
-impl Drop for TileCanvas {
-    fn drop(&mut self) {
-        for tile in self.tiles.drain(..) {
-            if let Tile::Spilled { path, mmap } = tile {
-                drop(mmap);
-                let _ = std::fs::remove_file(path);
-            }
-        }
-        if let Some(dir) = &self.spill_dir {
-            let _ = std::fs::remove_dir(dir);
-        }
     }
 }
 
@@ -696,14 +659,23 @@ impl StitchSession {
         }
     }
 
-    fn checkpoint(&self) -> Checkpoint {
-        Checkpoint {
-            canvas_height: self.canvas_height(),
-            prev: self.prev.clone().or_else(|| self.pending_first.clone()),
-            header: self.header,
-            footer: self.footer,
-            frames_accepted: self.frames_accepted,
-        }
+    // Move accepted frames into a bounded history. Spilling canvas tiles
+    // alone cannot bound the full-size viewports retained for undo.
+    fn remember(&mut self, cp: Checkpoint) {
+        const MAX_BYTES: usize = 32 * 1024 * 1024;
+        self.undo_stack.push(cp);
+        let mut bytes = 0usize;
+        let keep = self
+            .undo_stack
+            .iter()
+            .rev()
+            .take(64)
+            .take_while(|item| {
+                bytes = bytes.saturating_add(item.prev.as_ref().map_or(0, |f| f.pixels.capacity()));
+                bytes <= MAX_BYTES
+            })
+            .count();
+        self.undo_stack.drain(..self.undo_stack.len() - keep);
     }
 
     /// Push the next captured frame. On `Err` (no confident offset,
@@ -762,24 +734,32 @@ impl StitchSession {
             });
         }
 
-        // Accept: checkpoint first so undo can rewind exactly here.
-        let cp = self.checkpoint();
         let content_h = frame.height - header - footer;
-        if self.canvas.is_none() {
-            // Second frame overall: seed canvas with first frame's
-            // content (fixed bars stripped), then append the new rows.
-            let first = self.pending_first.take().expect("pending first frame");
-            let mut canvas = self.make_canvas(frame.width);
-            canvas.append_rows(&first, header, content_h)?;
-            self.canvas = Some(canvas);
-            self.header = header;
-            self.footer = footer;
-            self.bands_locked = true;
-        }
         let new_rows = m.offset as u32;
-        let canvas = self.canvas.as_mut().unwrap();
-        canvas.append_rows(&frame, header + content_h - new_rows, new_rows)?;
-        self.undo_stack.push(cp);
+        let old_height = self.canvas_height();
+        let start = header + content_h - new_rows;
+        if let Some(canvas) = self.canvas.as_mut() {
+            if let Err(e) = canvas.append_rows(&frame, start, new_rows) {
+                canvas.truncate(old_height);
+                return Err(e);
+            }
+        } else {
+            let mut canvas = self.make_canvas(frame.width);
+            canvas.append_rows(prev, header, content_h)?;
+            canvas.append_rows(&frame, start, new_rows)?;
+            self.canvas = Some(canvas);
+        }
+        let cp = Checkpoint {
+            canvas_height: old_height,
+            prev: self.prev.take().or_else(|| self.pending_first.take()),
+            header: self.header,
+            footer: self.footer,
+            frames_accepted: self.frames_accepted,
+        };
+        self.remember(cp);
+        self.header = header;
+        self.footer = footer;
+        self.bands_locked = true;
         self.prev = Some(frame);
         self.frames_accepted += 1;
         Ok(PushOutcome::Appended {
@@ -825,6 +805,59 @@ impl StitchSession {
         }
         self.frames_accepted = cp.frames_accepted;
         true
+    }
+
+    /// Encode one scanline at a time, including spilled tiles. Only a complete
+    /// file is published and an existing destination is never overwritten.
+    pub fn save_png(&self, path: &std::path::Path) -> Result<(), String> {
+        use std::io::Write;
+        let frame = self
+            .prev
+            .as_ref()
+            .or(self.pending_first.as_ref())
+            .ok_or("Empty session")?;
+        let height = self.total_height();
+        let mut file = tempfile::NamedTempFile::new_in(path.parent().ok_or("No output folder")?)
+            .map_err(|e| e.to_string())?;
+        {
+            let mut encoder = png::Encoder::new(file.as_file_mut(), frame.width, height);
+            encoder.set_color(png::ColorType::Rgb);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder.set_compression(png::Compression::Fast);
+            let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
+            let mut stream = writer.stream_writer().map_err(|e| e.to_string())?;
+            let rb = frame.width as usize * 4;
+            let mut row = Vec::with_capacity(frame.width as usize * 3);
+            for y in 0..height {
+                let bytes = if let Some(c) = self
+                    .canvas
+                    .as_ref()
+                    .filter(|_| y >= self.header && y < height - self.footer)
+                {
+                    let index = y - self.header;
+                    let tile = &c.tiles[(index / c.tile_rows) as usize];
+                    let start = (index % c.tile_rows) as usize * rb;
+                    &tile.as_slice()[start..start + rb]
+                } else {
+                    let src = if y >= height - self.footer {
+                        frame.height - (height - y)
+                    } else {
+                        y
+                    };
+                    let start = src as usize * frame.stride;
+                    &frame.pixels[start..start + rb]
+                };
+                row.clear();
+                for px in bytes.chunks_exact(4) {
+                    row.extend_from_slice(&[px[2], px[1], px[0]]);
+                }
+                stream.write_all(&row).map_err(|e| e.to_string())?;
+            }
+            stream.finish().map_err(|e| e.to_string())?;
+            writer.finish().map_err(|e| e.to_string())?;
+        }
+        file.persist_noclobber(path).map_err(|e| e.to_string())?;
+        Ok(())
     }
 
     /// Export header (once) + stitched content + footer (once).
@@ -1084,7 +1117,69 @@ mod tests {
     }
 
     #[test]
+    fn png_streams_spills_and_never_overwrites() {
+        let mut session = StitchSession::with_tile_limits(
+            StitchConfig {
+                min_overlap_rows: 8,
+                ..Default::default()
+            },
+            8,
+            1,
+            None,
+        );
+        let dir = tempfile::tempdir().unwrap();
+        for n in [0, 12, 24] {
+            session.push_frame(frame_at(n)).unwrap();
+            let file = dir.path().join(format!("{n}.png"));
+            session.save_png(&file).unwrap();
+            assert!(session.save_png(&file).is_err());
+            let mut decoder =
+                png::Decoder::new(std::io::BufReader::new(std::fs::File::open(file).unwrap()))
+                    .read_info()
+                    .unwrap();
+            let mut rgb = vec![0; decoder.output_buffer_size().unwrap()];
+            decoder.next_frame(&mut rgb).unwrap();
+            let original = session.finish().unwrap();
+            assert_eq!(rgb.len(), original.pixels.len() / 4 * 3);
+            for (a, b) in rgb.chunks_exact(3).zip(original.pixels.chunks_exact(4)) {
+                assert_eq!(a, [b[2], b[1], b[0]]);
+            }
+        }
+        assert!(session.spilled_tiles() > 0);
+    }
+
+    #[test]
+    fn history_is_bounded_and_keeps_latest() {
+        let mut s = session();
+        for n in 0..70 {
+            s.remember(Checkpoint {
+                canvas_height: n,
+                prev: None,
+                header: 0,
+                footer: 0,
+                frames_accepted: n,
+            });
+        }
+        assert_eq!(s.undo_stack.len(), 64);
+        for n in 70..73 {
+            s.remember(Checkpoint {
+                canvas_height: n,
+                prev: Some(FrameBuffer::new(2048, 2048)),
+                header: 0,
+                footer: 0,
+                frames_accepted: n,
+            });
+        }
+        assert_eq!(s.undo_stack.len(), 2);
+        assert_eq!(s.undo_stack[0].canvas_height, 71);
+    }
+
+    #[test]
     fn production_tile_constants() {
+        for width in [320, 1920, 3840, 7680] {
+            let canvas = TileCanvas::new(width);
+            assert!(canvas.max_mem_tiles * canvas.tile_capacity_bytes() <= 32 << 20);
+        }
         assert_eq!(TILE_ROWS, 2048);
         assert_eq!(MAX_MEM_TILES, 8);
         let c = TileCanvas::new(100);

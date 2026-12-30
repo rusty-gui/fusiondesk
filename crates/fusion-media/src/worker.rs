@@ -22,7 +22,7 @@
 use crate::record::{plan_recording, IdlePolicy, RecordConfig};
 use crate::stitch::{PushOutcome, StitchConfig, StitchSession};
 use fusion_capture::image::FrameBuffer;
-use std::io::{BufRead, Write};
+use std::io::{BufRead, Read, Write};
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -91,48 +91,7 @@ fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
-/// Decode a 24/32-bit BMP (as produced by `FrameBuffer::to_bmp_bytes`).
-pub fn frame_from_bmp(bytes: &[u8]) -> Result<FrameBuffer, String> {
-    if bytes.len() < 54 || &bytes[0..2] != b"BM" {
-        return Err("not a BMP".into());
-    }
-    let data_off = u32::from_le_bytes(bytes[10..14].try_into().unwrap()) as usize;
-    let width = i32::from_le_bytes(bytes[18..22].try_into().unwrap());
-    let height_raw = i32::from_le_bytes(bytes[22..26].try_into().unwrap());
-    let bpp = u16::from_le_bytes(bytes[28..30].try_into().unwrap());
-    if width <= 0 || height_raw == 0 || !(bpp == 24 || bpp == 32) {
-        return Err(format!("unsupported BMP {width}x{height_raw} {bpp}bpp"));
-    }
-    let height = height_raw.unsigned_abs();
-    let top_down = height_raw < 0;
-    let row_bytes = ((width as usize * bpp as usize + 31) / 32) * 4;
-    let mut frame = FrameBuffer::new(width as u32, height);
-    for row in 0..height as usize {
-        let src_row = if top_down {
-            row
-        } else {
-            height as usize - 1 - row
-        };
-        let src = data_off + src_row * row_bytes;
-        for x in 0..width as usize {
-            let o = src + x * (bpp as usize / 8);
-            if o + 2 >= bytes.len() {
-                return Err("BMP truncated".into());
-            }
-            let a = if bpp == 32 && o + 3 < bytes.len() {
-                bytes[o + 3]
-            } else {
-                255
-            };
-            frame.set_pixel(
-                x as u32,
-                row as u32,
-                [bytes[o], bytes[o + 1], bytes[o + 2], a],
-            );
-        }
-    }
-    Ok(frame)
-}
+pub use fusion_capture::image::frame_from_bmp;
 
 fn load_frame(spec: &serde_json::Value) -> Result<FrameBuffer, String> {
     if let Some(b64) = spec.get("bmp_base64").and_then(|v| v.as_str()) {
@@ -142,12 +101,28 @@ fn load_frame(spec: &serde_json::Value) -> Result<FrameBuffer, String> {
         .get("path")
         .and_then(|v| v.as_str())
         .ok_or("frame needs \"path\" or \"bmp_base64\"")?;
-    let bytes = std::fs::read(path).map_err(|e| format!("read frame {path}: {e}"))?;
+    const LIMIT: u64 = fusion_capture::image::MAX_FRAME_PIXELS * 4 + 4096;
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    file.take(LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > LIMIT {
+        return Err("frame file too large".into());
+    }
     match (
         spec.get("width").and_then(|v| v.as_u64()),
         spec.get("height").and_then(|v| v.as_u64()),
     ) {
-        (Some(w), Some(h)) => FrameBuffer::from_pixels(w as u32, h as u32, w as usize * 4, bytes),
+        (Some(w), Some(h))
+            if w > 0 && h > 0 && w <= fusion_capture::image::MAX_FRAME_PIXELS / h =>
+        {
+            if w * h * 4 != bytes.len() as u64 {
+                return Err("raw frame length mismatch".into());
+            }
+            FrameBuffer::from_pixels(w as u32, h as u32, w as usize * 4, bytes)
+        }
+        (Some(_), _) | (_, Some(_)) => Err("invalid raw frame dimensions".into()),
         _ => frame_from_bmp(&bytes),
     }
 }
@@ -308,17 +283,24 @@ pub fn run() -> Result<(), String> {
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(90),
     );
-    let (tx, rx) = mpsc::channel::<String>();
+    let (tx, rx) = mpsc::sync_channel::<String>(0);
     std::thread::spawn(move || {
         let stdin = std::io::stdin();
-        for line in stdin.lock().lines() {
-            match line {
-                Ok(l) => {
-                    if tx.send(l).is_err() {
+        let mut input = stdin.lock();
+        loop {
+            let mut line = String::new();
+            let mut limited = input.by_ref().take(64 * 1024 * 1024 + 1);
+            match limited.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) if limited.limit() == 0 => {
+                    eprintln!("media request exceeds 64 MiB");
+                    break;
+                }
+                Ok(_) => {
+                    if tx.send(line).is_err() {
                         break;
                     }
                 }
-                Err(_) => break,
             }
         }
     });
@@ -336,7 +318,9 @@ pub fn run() -> Result<(), String> {
                 let cmd: serde_json::Value =
                     serde_json::from_str(&line).unwrap_or_else(|_| serde_json::json!({}));
                 let shutdown = cmd.get("cmd").and_then(|v| v.as_str()) == Some("shutdown");
+                drop(line);
                 let resp = worker.handle(&cmd);
+                drop(cmd);
                 let mut out = stdout.lock();
                 let _ = writeln!(out, "{resp}");
                 let _ = out.flush();

@@ -26,14 +26,12 @@ pub mod windows;
 
 pub mod annotate;
 pub mod image;
-pub mod motion;
 pub mod pin;
 pub mod selection;
 pub mod toolbar;
 
 pub use annotate::{AnnotationDoc, AnnotationItem, Color};
 pub use image::FrameBuffer;
-pub use motion::{Anim, MotionMode};
 pub use pin::{PinAction, PinState};
 pub use selection::{FPoint, Monitor, MouseButton, Point, Rect, SelectionState};
 pub use toolbar::{EditorState, ToolbarAction};
@@ -67,3 +65,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(windows)]
+pub mod desktop;

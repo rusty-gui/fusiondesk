@@ -84,5 +84,5 @@ C. ocr/ui：云 OCR 显式 opt-in、payload 上限、有界 pending、elapsed �
 - [ ] 划词翻译真机、剪贴板原内容恢复（含图片剪贴板）
 - [ ] 设置开关重启后保持；复制按钮 ack 后才显示已复制
 - [ ] 云 OCR 默认关：本地失败不上传；开启后结果标注云端
-- [ ] RPC 无 token 请求被拒；带 token 的 Pot 兼容调用可用
+- [ ] RPC 无 token 请求被拒；带 token 的 本地 RPC 兼容调用可用
 - [ ] 空载/截图/OCR/关窗后任务管理器内存曲线

@@ -67,7 +67,9 @@ fn speak_sapi(text: &str, cfg: &TtsConfig) -> Result<(), String> {
             if ($env:FUSION_TTS_VOICE) { try { $s.SelectVoice($env:FUSION_TTS_VOICE) } catch {} } \
             $s.Rate = [int]$env:FUSION_TTS_RATE; \
             $s.Speak($env:FUSION_TTS_TEXT)";
+        use std::os::windows::process::CommandExt;
         let status = Command::new("powershell")
+            .creation_flags(0x08000000)
             .args(["-NoProfile", "-NonInteractive", "-Command", script])
             .env("FUSION_TTS_TEXT", text)
             .env("FUSION_TTS_VOICE", &cfg.voice)

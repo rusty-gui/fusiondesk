@@ -7,6 +7,7 @@ repository.workspace = true
 description = "FusionDesk resident micro-kernel: feature manager, hotkeys/tray skeleton, local HTTP RPC, worker reaper"
 
 [dependencies]
+getrandom = "0.2"
 fusion-proto = { path = "../fusion-proto" }
 fusion-theme = { path = "../fusion-theme" }
 fusion-capture = { path = "../fusion-capture" }

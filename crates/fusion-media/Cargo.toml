@@ -7,6 +7,8 @@ repository.workspace = true
 description = "FusionDesk media worker: scrolling long-screenshot stitching (fixed-bar removal, ZNCC offset, tiled canvas with mmap spill) and screen-recording planning (frame ring, FFmpeg sidecar config, command builder)"
 
 [dependencies]
+png = "0.18"
+tempfile = "3"
 fusion-capture = { path = "../fusion-capture" }
 serde = { workspace = true }
 serde_json = { workspace = true }

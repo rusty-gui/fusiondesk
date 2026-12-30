@@ -7,6 +7,7 @@ repository.workspace = true
 description = "FusionDesk OCR worker: three-tier OCR (system / PP-OCR sidecar / cloud), pin word selection, auto-mosaic, TTS"
 
 [dependencies]
+rxing = { version = "=0.9.4", default-features = false, features = ["decoders","encoding_rs","qrcode","oned","datamatrix"] }
 fusion-capture = { path = "../fusion-capture" }
 serde = { workspace = true }
 serde_json = { workspace = true }

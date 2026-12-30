@@ -268,7 +268,7 @@ pub fn apply_theme_tokens_js(tokens: &ThemeTokens, custom_css: &str) -> String {
 /// built `wry::WebView` to [`webview::ManagedWebView::attach`].
 #[cfg(feature = "webview")]
 pub mod webview {
-    use super::{apply_theme_js, apply_theme_tokens_js, UiAction, UiLifecycle, UiMode, UiState};
+    use super::{apply_theme_js, apply_theme_tokens_js, UiAction, UiLifecycle, UiMode};
     use fusion_proto::ThemeTokens;
 
     /// A live wry WebView plus the theme-injection entry points.
@@ -373,6 +373,303 @@ pub mod webview {
             }
         }
     }
+    #[cfg(windows)]
+    fn opacity(window: &tao::window::Window, percent: u8) -> bool {
+        use tao::platform::windows::WindowExtWindows;
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        let hwnd = window.hwnd() as _;
+        unsafe {
+            let style = GetWindowLongW(hwnd, GWL_EXSTYLE);
+            if percent >= 100 {
+                SetWindowLongW(hwnd, GWL_EXSTYLE, style & !(WS_EX_LAYERED as i32));
+                return GetWindowLongW(hwnd, GWL_EXSTYLE) & WS_EX_LAYERED as i32 == 0;
+            }
+            SetWindowLongW(hwnd, GWL_EXSTYLE, style | WS_EX_LAYERED as i32);
+            SetLayeredWindowAttributes(
+                hwnd,
+                0,
+                ((percent as u16 * 255 + 50) / 100) as u8,
+                LWA_ALPHA,
+            ) != 0
+        }
+    }
+    #[cfg(not(windows))]
+    fn opacity(_: &tao::window::Window, percent: u8) -> bool {
+        percent == 100
+    }
+
+    #[cfg(windows)]
+    mod editor {
+        use tao::platform::windows::WindowExtWindows;
+        use windows_sys::Win32::{
+            Foundation::*,
+            Graphics::Gdi::*,
+            UI::{
+                Input::KeyboardAndMouse::{GetKeyState, SetFocus},
+                Shell::{DefSubclassProc, SetWindowSubclass},
+                WindowsAndMessaging::*,
+            },
+        };
+        type Callback = Box<dyn Fn(&str, String)>;
+        thread_local! {
+            static SEND:std::cell::RefCell<Option<Callback>>=const{std::cell::RefCell::new(None)};
+            static IME:std::cell::Cell<bool>=const{std::cell::Cell::new(false)};
+        }
+        unsafe fn notify(h: HWND, action: &str) {
+            let mut data = vec![0u16; GetWindowTextLengthW(h) as usize + 1];
+            let n = GetWindowTextW(h, data.as_mut_ptr(), data.len() as i32);
+            let value = String::from_utf16_lossy(&data[..n as usize]).replace("\r\n", "\n");
+            SEND.with_borrow(|f| {
+                if let Some(send) = f {
+                    send(action, value)
+                }
+            });
+        }
+        unsafe extern "system" fn proc(
+            h: HWND,
+            msg: u32,
+            w: WPARAM,
+            l: LPARAM,
+            _id: usize,
+            font: usize,
+        ) -> LRESULT {
+            match msg {
+                WM_IME_STARTCOMPOSITION => IME.set(true),
+                WM_IME_ENDCOMPOSITION => IME.set(false),
+                WM_KEYDOWN if !IME.get() && w == 13 && GetKeyState(16) >= 0 => {
+                    notify(h, "submit");
+                    return 0;
+                }
+                WM_CHAR if w == 13 && GetKeyState(16) >= 0 => return 0,
+                WM_KEYDOWN if !IME.get() && w == 27 => {
+                    notify(h, "close");
+                    return 0;
+                }
+                WM_KEYDOWN if w == 65 && GetKeyState(17) < 0 => {
+                    SendMessageW(h, 0xb1, 0, -1);
+                    return 0;
+                }
+                WM_KILLFOCUS => {
+                    IME.set(false);
+                    notify(h, "input");
+                    ShowWindow(h, SW_HIDE);
+                }
+                WM_NCDESTROY => {
+                    let rc = DefSubclassProc(h, msg, w, l);
+                    DeleteObject(font as _);
+                    return rc;
+                }
+                _ => {}
+            }
+            let result = DefSubclassProc(h, msg, w, l);
+            if matches!(
+                msg,
+                WM_CHAR
+                    | WM_CUT
+                    | WM_PASTE
+                    | WM_CLEAR
+                    | WM_UNDO
+                    | WM_KEYUP
+                    | WM_IME_ENDCOMPOSITION
+                    | WM_SETTEXT
+            ) {
+                notify(h, "input")
+            }
+            result
+        }
+        pub fn open(
+            window: &tao::window::Window,
+            old: isize,
+            v: &serde_json::Value,
+            send: Callback,
+        ) -> isize {
+            let Some(a) = v.as_array().filter(|a| a.len() >= 6) else {
+                return old;
+            };
+            let px = |i: usize| a[i].as_f64().unwrap_or(0.).round() as i32;
+            let host = window.hwnd() as HWND;
+            let mut h = old as HWND;
+            unsafe {
+                if h.is_null() {
+                    h = CreateWindowExW(
+                        0,
+                        "EDIT\0".encode_utf16().collect::<Vec<_>>().as_ptr(),
+                        std::ptr::null(),
+                        WS_CHILD
+                            | WS_TABSTOP
+                            | WS_VSCROLL
+                            | ES_MULTILINE as u32
+                            | ES_AUTOVSCROLL as u32
+                            | ES_WANTRETURN as u32,
+                        0,
+                        0,
+                        1,
+                        1,
+                        host,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                        std::ptr::null(),
+                    );
+                    if h.is_null() {
+                        return 0;
+                    }
+                    let font = CreateFontW(
+                        -px(4).clamp(12, 70),
+                        0,
+                        0,
+                        0,
+                        400,
+                        0,
+                        0,
+                        0,
+                        1,
+                        0,
+                        0,
+                        5,
+                        0,
+                        "Microsoft YaHei UI\0"
+                            .encode_utf16()
+                            .collect::<Vec<_>>()
+                            .as_ptr(),
+                    );
+                    if SetWindowSubclass(h, Some(proc), 1, font as usize) == 0 {
+                        DeleteObject(font);
+                        DestroyWindow(h);
+                        return 0;
+                    }
+                    SendMessageW(h, WM_SETFONT, font as usize, 1);
+                    SendMessageW(h, 0xc5, 65536, 0);
+                }
+                if a[5].is_string() {
+                    SEND.with_borrow_mut(|f| *f = None);
+                    let text = a[5]
+                        .as_str()
+                        .unwrap_or("")
+                        .replace('\n', "\r\n")
+                        .encode_utf16()
+                        .chain([0])
+                        .collect::<Vec<_>>();
+                    SetWindowTextW(h, text.as_ptr());
+                    let pos = a
+                        .get(6)
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(text.len() as u64);
+                    SendMessageW(h, 0xb1, pos as usize, pos as isize);
+                    SEND.with_borrow_mut(|f| *f = Some(send));
+                } else if IsWindowVisible(h) == 0 {
+                    return old;
+                }
+                SetWindowPos(
+                    h,
+                    HWND_TOP,
+                    px(0),
+                    px(1),
+                    px(2).max(1),
+                    px(3).max(1),
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+                if a[5].is_string() {
+                    SetFocus(h);
+                }
+            }
+            h as isize
+        }
+        pub fn hide(h: isize) {
+            if h != 0 {
+                unsafe {
+                    ShowWindow(h as HWND, SW_HIDE);
+                }
+            }
+        }
+    }
+    #[cfg(windows)]
+    fn candidate(window: &tao::window::Window, v: &serde_json::Value) {
+        use tao::platform::windows::WindowExtWindows;
+        use windows_sys::Win32::{
+            Foundation::{POINT, RECT},
+            Graphics::Gdi::{ClientToScreen, ScreenToClient},
+            UI::{
+                Input::{Ime::*, KeyboardAndMouse::GetFocus},
+                WindowsAndMessaging::IsChild,
+            },
+        };
+        let Some(rect) = v.as_array().filter(|a| a.len() == 3) else {
+            return;
+        };
+        let axis = |i: usize| {
+            rect[i]
+                .as_f64()
+                .unwrap_or_default()
+                .clamp(0., 32768.)
+                .round() as i32
+        };
+        let mut point = POINT {
+            x: axis(0),
+            y: axis(1),
+        };
+        let height = axis(2).max(1);
+        unsafe {
+            let host = window.hwnd() as _;
+            let child = GetFocus();
+            if child.is_null() || (child != host && IsChild(host, child) == 0) {
+                return;
+            }
+            if ClientToScreen(host, &mut point) == 0 || ScreenToClient(child, &mut point) == 0 {
+                return;
+            }
+            let im = ImmGetContext(child);
+            if im.is_null() {
+                return;
+            }
+            let area = RECT {
+                left: point.x,
+                top: point.y - height,
+                right: point.x + 2,
+                bottom: point.y + 2,
+            };
+            ImmSetCandidateWindow(
+                im,
+                &CANDIDATEFORM {
+                    dwIndex: 0,
+                    dwStyle: CFS_EXCLUDE,
+                    ptCurrentPos: point,
+                    rcArea: area,
+                },
+            );
+            ImmReleaseContext(child, im);
+        }
+    }
+    #[cfg(windows)]
+    fn near_cursor(window: &tao::window::Window) {
+        use windows_sys::Win32::{
+            Foundation::POINT, Graphics::Gdi::*, UI::WindowsAndMessaging::GetCursorPos,
+        };
+        unsafe {
+            let mut pt = POINT { x: 0, y: 0 };
+            let mut info: MONITORINFO = std::mem::zeroed();
+            info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            if GetCursorPos(&mut pt) == 0
+                || GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mut info) == 0
+            {
+                return;
+            }
+            let area = info.rcWork;
+            let sz = window.outer_size();
+            let fit = |p: i32, lo: i32, hi: i32, len: i32| {
+                let q = if p + 16 + len <= hi {
+                    p + 16
+                } else {
+                    p - 16 - len
+                };
+                q.clamp(lo, (hi - len).max(lo))
+            };
+            window.set_outer_position(tao::dpi::PhysicalPosition::new(
+                fit(pt.x, area.left, area.right, sz.width as i32),
+                fit(pt.y, area.top, area.bottom, sz.height as i32),
+            ));
+        }
+    }
+
     /// Run a translate/settings window to completion (blocks). The
     /// window starts visible; closing it hides or destroys the WebView
     /// per `mode` — Balanced keeps the process alive for the retention
@@ -383,27 +680,93 @@ pub mod webview {
         html: String,
         mode: UiMode,
         theme: &ThemeTokens,
-        on_ipc: impl Fn(String) + 'static,
+        on_ipc: impl Fn(String) -> Option<(String, Option<UiMode>)> + Send + 'static,
+        mut next_page: impl FnMut() -> Option<(String, UiMode, ThemeTokens)> + Send + 'static,
     ) -> Result<(), String> {
         use std::time::{Duration, Instant};
         use tao::event::{Event, WindowEvent};
         use tao::event_loop::{ControlFlow, EventLoopBuilder};
         use tao::window::WindowBuilder;
 
-        let event_loop = EventLoopBuilder::new().build();
+        enum Update {
+            Page(Option<(String, UiMode, ThemeTokens)>),
+            Float(serde_json::Value),
+            Reply(String, Option<UiMode>),
+        }
+        let event_loop = EventLoopBuilder::<Update>::with_user_event().build();
+        let replies = event_loop.create_proxy();
+        let proxy = event_loop.create_proxy();
+        std::thread::spawn(move || loop {
+            let page = next_page();
+            let done = page.is_none();
+            if proxy.send_event(Update::Page(page)).is_err() || done {
+                break;
+            }
+        });
+        let is_float = |html: &str| html.contains("<title>FusionDesk 翻译</title>");
+        let mut floating = is_float(&html);
+        let mut composing = false;
+        let mut pinned = false;
+        let mut alpha = 100u8;
+        let size = |f: bool| {
+            if f {
+                tao::dpi::LogicalSize::new(362., 340.)
+            } else {
+                tao::dpi::LogicalSize::new(420., 520.)
+            }
+        };
         let window = WindowBuilder::new()
+            .with_visible(false)
+            .with_decorations(!floating)
+            .with_min_inner_size(tao::dpi::LogicalSize::new(320., 240.))
             .with_title(title)
-            .with_inner_size(tao::dpi::LogicalSize::new(420.0, 520.0))
+            .with_inner_size(size(floating))
             .build(&event_loop)
             .map_err(|e| format!("ui window: {e}"))?;
+        let (queue, calls) = std::sync::mpsc::sync_channel::<String>(8);
+        std::thread::spawn(move || {
+            for msg in calls {
+                if let Some((js, mode)) = on_ipc(msg) {
+                    if replies.send_event(Update::Reply(js, mode)).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        #[cfg(windows)]
+        {
+            use tao::platform::windows::IconExtWindows;
+            window.set_window_icon(tao::window::Icon::from_resource(101, None).ok());
+            if floating {
+                near_cursor(&window);
+            }
+        }
+        #[cfg(windows)]
+        let edit_proxy = event_loop.create_proxy();
+        #[cfg(windows)]
+        let mut editor_handle = 0isize;
+        let controls = event_loop.create_proxy();
         let webview = wry::WebViewBuilder::new()
             .with_html(html)
-            .with_ipc_handler(move |req| on_ipc(req.body().clone()))
+            .with_ipc_handler(move |req| {
+                let body = req.into_body();
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
+                    if v["cmd"] == "float" {
+                        let _ = controls.send_event(Update::Float(v));
+                        return;
+                    }
+                }
+                let _ = queue.try_send(body);
+            })
             .build(&window)
             .map_err(|e| format!("ui webview: {e}"))?;
-        let _ = webview.evaluate_script(&apply_theme_tokens_js(theme, ""));
+        let theme_js = apply_theme_tokens_js(theme, "");
+        let _ = webview.evaluate_script(&theme_js);
 
         let started = Instant::now();
+        window.set_visible(true);
+        window.set_focus();
+        let _ = webview.focus();
         let mut lifecycle = UiLifecycle::new(mode);
         lifecycle.on_open(0);
         let mut webview = Some(webview);
@@ -411,32 +774,171 @@ pub mod webview {
         event_loop.run(move |event, _, control_flow| {
             let now_ms = started.elapsed().as_millis() as u64;
             match event {
+                Event::UserEvent(Update::Float(v)) if floating => {
+                    match v["action"].as_str().unwrap_or("") {
+                        #[cfg(windows)]
+                        "edit" => {
+                            let sender = edit_proxy.clone();
+                            editor_handle = editor::open(
+                                &window,
+                                editor_handle,
+                                &v["value"],
+                                Box::new(move |action, text| {
+                                    let ev = if action == "close" {
+                                        Update::Float(serde_json::json!({"action":"close"}))
+                                    } else {
+                                        Update::Reply(
+                                            format!(
+                                                "window.onNativeEdit?.('{}',{})",
+                                                action,
+                                                serde_json::json!(text)
+                                            ),
+                                            None,
+                                        )
+                                    };
+                                    let _ = sender.send_event(ev);
+                                }),
+                            );
+                            return;
+                        }
+                        #[cfg(windows)]
+                        "end_edit" => {
+                            editor::hide(editor_handle);
+                            return;
+                        }
+                        "ime" => {
+                            let active = v["value"].is_array();
+                            if composing != active {
+                                composing = active;
+                                if pinned {
+                                    window.set_always_on_top(!active)
+                                }
+                                if alpha < 100 {
+                                    opacity(&window, if active { 100 } else { alpha });
+                                }
+                            }
+                            #[cfg(windows)]
+                            if active {
+                                candidate(&window, &v["value"]);
+                            }
+                            return;
+                        }
+                        "pin" => {
+                            pinned = !pinned;
+                            window.set_always_on_top(pinned && !composing);
+                        }
+                        "opacity" => {
+                            let value = v["value"].as_u64().unwrap_or(100).clamp(40, 100) as u8;
+                            if composing || opacity(&window, value) {
+                                alpha = value;
+                            }
+                        }
+                        "drag" => {
+                            let _ = window.drag_window();
+                        }
+                        "close" => {
+                            if lifecycle.on_close(now_ms) == UiAction::DestroyWebView {
+                                drop(webview.take());
+                                *control_flow = ControlFlow::Exit;
+                                return;
+                            }
+                            #[cfg(windows)]
+                            editor::hide(editor_handle);
+                            window.set_visible(false);
+                        }
+                        _ => {}
+                    }
+                    if let Some(view) = webview.as_ref() {
+                        let _ = view
+                            .evaluate_script(&format!("window.setFloatState?.({pinned},{alpha})"));
+                    }
+                }
+                Event::UserEvent(Update::Reply(js, mode)) => {
+                    if let Some(mode) = mode {
+                        if lifecycle.set_mode(mode, now_ms) == UiAction::DestroyWebView {
+                            drop(webview.take());
+                            *control_flow = ControlFlow::Exit;
+                            return;
+                        }
+                    }
+                    if let Some(view) = webview.as_ref() {
+                        let _ = view.evaluate_script(&js);
+                    }
+                }
+                Event::UserEvent(Update::Page(Some((html, mode, tokens)))) => {
+                    let theme_js = apply_theme_tokens_js(&tokens, "");
+                    if html.is_empty() {
+                        if let Some(view) = webview.as_ref() {
+                            let _ = view.evaluate_script(&theme_js);
+                        }
+                        return;
+                    }
+                    if composing {
+                        composing = false;
+                        window.set_always_on_top(pinned);
+                        opacity(&window, alpha);
+                    }
+                    #[cfg(windows)]
+                    editor::hide(editor_handle);
+                    let next = is_float(&html);
+                    let was_hidden = !lifecycle.is_visible();
+                    if next != floating {
+                        window.set_always_on_top(next && pinned);
+                        window.set_decorations(!next);
+                        window.set_inner_size(size(next));
+                        opacity(&window, if next { alpha } else { 100 });
+                    }
+                    #[cfg(windows)]
+                    if next && (!floating || was_hidden || !pinned) {
+                        near_cursor(&window)
+                    }
+                    floating = next;
+                    window.set_minimized(false);
+                    lifecycle.on_open(now_ms);
+                    lifecycle.set_mode(mode, now_ms);
+                    if let Some(view) = webview.as_ref() {
+                        if let Err(e) = view.load_html(&html) {
+                            eprintln!("reload UI: {e}");
+                            *control_flow = ControlFlow::Exit;
+                            return;
+                        }
+                        let _ = view.evaluate_script(&theme_js);
+                    }
+                    window.set_visible(true);
+                    window.set_focus();
+                    if let Some(view) = webview.as_ref() {
+                        let _ = view.focus();
+                    }
+                }
+                Event::UserEvent(Update::Page(None)) => {
+                    drop(webview.take());
+                    *control_flow = ControlFlow::Exit;
+                    return;
+                }
                 Event::WindowEvent {
                     event: WindowEvent::CloseRequested,
                     window_id: id,
                     ..
-                } if id == window_id => match lifecycle.on_close(now_ms) {
-                    UiAction::DestroyWebView => {
-                        webview = None;
+                } if id == window_id => {
+                    if lifecycle.on_close(now_ms) == UiAction::DestroyWebView {
+                        drop(webview.take());
                         *control_flow = ControlFlow::Exit;
+                        return;
                     }
-                    UiAction::HideWebView => {
-                        window.set_visible(false);
-                        *control_flow =
-                            ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(500));
-                    }
-                    _ => {}
-                },
-                Event::MainEventsCleared => {
-                    if lifecycle.tick(now_ms) == UiAction::DestroyWebView {
-                        webview = None;
-                        *control_flow = ControlFlow::Exit;
-                    } else if lifecycle.state() == UiState::HiddenRetained {
-                        *control_flow =
-                            ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(500));
-                    }
+                    #[cfg(windows)]
+                    editor::hide(editor_handle);
+                    window.set_visible(false);
                 }
                 _ => {}
+            }
+            if lifecycle.tick(now_ms) == UiAction::DestroyWebView {
+                drop(webview.take());
+                *control_flow = ControlFlow::Exit;
+            } else {
+                *control_flow = match lifecycle.retention_deadline_ms() {
+                    Some(ms) => ControlFlow::WaitUntil(started + Duration::from_millis(ms)),
+                    None => ControlFlow::Wait,
+                };
             }
         });
     }

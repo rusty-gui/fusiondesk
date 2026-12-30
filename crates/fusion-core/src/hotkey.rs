@@ -37,7 +37,7 @@ pub fn parse_chord(s: &str) -> Result<Chord, String> {
         }
     }
     let vk = vk.ok_or_else(|| format!("no key in chord {s:?}"))?;
-    if modifiers == 0 {
+    if modifiers == 0 && !(0x70..=0x79).contains(&vk) {
         // A bare key as a global hotkey would hijack typing everywhere.
         return Err(format!("chord {s:?} needs at least one modifier"));
     }
@@ -100,6 +100,15 @@ mod tests {
         assert_eq!(parse_chord("Win+Space").unwrap().modifiers, MOD_WIN);
     }
 
+    #[test]
+    fn standalone_function_keys() {
+        for n in 1..=10 {
+            let c = parse_chord(&format!("F{n}")).unwrap();
+            assert_eq!(c.vk, 0x6f + n);
+            assert_eq!(c.modifiers, 0);
+        }
+        assert!(parse_chord("F11").is_err());
+    }
     #[test]
     fn rejects_bare_and_bogus() {
         assert!(parse_chord("A").is_err());

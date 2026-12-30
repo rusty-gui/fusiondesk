@@ -10,7 +10,7 @@ description = "FusionDesk WebView UI shell: lifecycle state machine (strict/bala
 default = []
 # Real WebView host. Off by default so the pure-logic crate (and CI without
 # webkit2gtk / WebView2) builds with zero GUI dependencies.
-webview = ["dep:wry", "dep:tao"]
+webview = ["dep:wry", "dep:tao", "dep:windows-sys"]
 
 [dependencies]
 fusion-proto = { path = "../fusion-proto" }
@@ -19,3 +19,6 @@ wry = { version = "0.55", optional = true }
 tao = { version = "0.34", optional = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { optional=true, version="0.59", features=["Win32_Foundation","Win32_Graphics_Gdi","Win32_UI_WindowsAndMessaging","Win32_UI_Input_Ime","Win32_UI_Shell","Win32_UI_Input_KeyboardAndMouse"] }

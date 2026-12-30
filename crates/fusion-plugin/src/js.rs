@@ -7,7 +7,7 @@
 //! - no filesystem / process / environment globals are exposed — the
 //!   only host surface is `host.fetch` (size-capped, timed out),
 //!   `host.base64Encode/Decode`, `host.sha256`, `host.kvGet/kvSet`;
-//! - `utils.tauriFetch` shim maps Pot's plugin API onto `host.fetch`.
+//! - `utils.tauriFetch` shim maps the plugin API onto `host.fetch`.
 //!
 //! Supported plugin shape (documented subset of .potext):
 //! `async function translate(text, from, to, options) { return "..."; }`
@@ -28,7 +28,7 @@ pub const PLUGIN_CALL_DEADLINE: Duration = Duration::from_secs(15);
 const FETCH_CAP_BYTES: usize = 1 << 20;
 
 #[derive(Debug, Clone, Deserialize)]
-pub struct PotextManifest {
+pub struct extManifest {
     pub id: String,
     #[serde(default)]
     pub display: String,
@@ -42,7 +42,7 @@ pub struct PluginEngine {
     runtime: Runtime,
     context: Context,
     deadline_ms: Arc<AtomicU64>,
-    pub manifest: Option<PotextManifest>,
+    pub manifest: Option<extManifest>,
 }
 
 fn now_ms() -> u64 {
@@ -53,7 +53,7 @@ fn now_ms() -> u64 {
 }
 
 const PRELUDE: &str = r#"
-// Pot compatibility shim: plugins written for Pot call
+// local RPCibility shim: plugins call
 // `await utils.tauriFetch(url, {method, headers, body})` and read `.data`.
 var utils = {
   tauriFetch: async function (url, options) {
@@ -71,6 +71,14 @@ var utils = {
 
 impl PluginEngine {
     pub fn new() -> Result<Self, String> {
+        Self::with_network(true)
+    }
+
+    pub fn offline() -> Result<Self, String> {
+        Self::with_network(false)
+    }
+
+    fn with_network(allow: bool) -> Result<Self, String> {
         let runtime = Runtime::new().map_err(|e| format!("quickjs runtime: {e}"))?;
         runtime.set_memory_limit(PLUGIN_MEMORY_LIMIT_BYTES);
         runtime.set_max_stack_size(PLUGIN_STACK_LIMIT_BYTES);
@@ -84,19 +92,26 @@ impl PluginEngine {
             deadline_ms,
             manifest: None,
         };
-        engine.install_host()?;
+        engine.install_host(allow)?;
         engine.eval(PRELUDE)?;
         Ok(engine)
     }
 
-    fn install_host(&self) -> Result<(), String> {
+    fn install_host(&self, allow: bool) -> Result<(), String> {
         let kv: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::new()));
         self.context.with(|ctx| {
             let host = Object::new(ctx.clone()).map_err(|e| e.to_string())?;
 
             let fetch = Function::new(
                 ctx.clone(),
-                |url: String, method: String, body: String, headers_json: String| {
+                move |url: String, method: String, body: String, headers_json: String| {
+                    if !allow {
+                        return Ok(FetchResult {
+                            status: 0,
+                            ok: false,
+                            body: "Networking disabled".into(),
+                        });
+                    }
                     host_fetch(&url, &method, &body, &headers_json)
                 },
             )
@@ -132,7 +147,13 @@ impl PluginEngine {
             host.set("kvGet", get).map_err(|e| e.to_string())?;
             let kv_set = kv.clone();
             let set = Function::new(ctx.clone(), move |k: String, v: String| {
-                kv_set.lock().unwrap().insert(k, v);
+                let mut store = kv_set.lock().unwrap();
+                if k.len() <= 128
+                    && v.len() <= 4096
+                    && (store.len() < 128 || store.contains_key(&k))
+                {
+                    store.insert(k, v);
+                }
             })
             .map_err(|e| e.to_string())?;
             host.set("kvSet", set).map_err(|e| e.to_string())?;
@@ -173,32 +194,38 @@ impl PluginEngine {
     }
 
     /// Load a `.potext` package (zip with info.json + main.js).
-    pub fn load_potext(&mut self, bytes: &[u8]) -> Result<PotextManifest, String> {
-        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes.to_vec()))
+    pub fn load_potext(&mut self, bytes: &[u8]) -> Result<extManifest, String> {
+        if bytes.len() > 8 << 20 {
+            return Err("potext archive exceeds 8 MiB".into());
+        }
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
             .map_err(|e| format!("potext zip: {e}"))?;
         let mut manifest_json = String::new();
         let mut main_js = String::new();
         for i in 0..archive.len() {
-            let mut file = archive
+            let file = archive
                 .by_index(i)
                 .map_err(|e| format!("potext entry: {e}"))?;
-            let name = file.name().to_string();
-            if name.ends_with("info.json") {
-                file.read_to_string(&mut manifest_json)
-                    .map_err(|e| format!("potext info.json: {e}"))?;
-            } else if name.ends_with("main.js") || name.ends_with("index.js") {
-                if file.size() > 2 * 1024 * 1024 {
-                    return Err("potext main.js exceeds 2 MiB".into());
-                }
-                file.read_to_string(&mut main_js)
-                    .map_err(|e| format!("potext main.js: {e}"))?;
+            let (target, limit) = match file.name().rsplit('/').next() {
+                Some("info.json") => (&mut manifest_json, 64 * 1024),
+                Some("main.js" | "index.js") => (&mut main_js, 2 * 1024 * 1024),
+                _ => continue,
+            };
+            if !target.is_empty() || file.size() > limit || file.size() == 0 {
+                return Err("potext: duplicate, empty or oversized entry".into());
+            }
+            file.take(limit + 1)
+                .read_to_string(target)
+                .map_err(|e| e.to_string())?;
+            if target.len() as u64 > limit {
+                return Err("potext entry too large".into());
             }
         }
         if main_js.is_empty() {
             return Err("potext: no main.js/index.js in package".into());
         }
-        let manifest: PotextManifest = if manifest_json.is_empty() {
-            PotextManifest {
+        let manifest: extManifest = if manifest_json.is_empty() {
+            extManifest {
                 id: "unknown".into(),
                 display: String::new(),
                 version: String::new(),
@@ -246,7 +273,10 @@ impl PluginEngine {
             if started.elapsed() > PLUGIN_CALL_DEADLINE {
                 return Err("plugin: deadline exceeded".into());
             }
-            match self.runtime.execute_pending_job() {
+            self.arm_deadline(PLUGIN_CALL_DEADLINE.saturating_sub(started.elapsed()));
+            let status = self.runtime.execute_pending_job();
+            self.disarm_deadline();
+            match status {
                 Ok(true) => continue,
                 Ok(false) => {
                     std::thread::sleep(Duration::from_millis(5));
@@ -369,6 +399,7 @@ fn do_fetch(
         return Err("host.fetch: private/localhost hosts blocked (SSRF guard)".into());
     }
     let mut builder = ureq::AgentBuilder::new()
+        .redirects(0)
         .timeout_connect(Duration::from_secs(5))
         .timeout(Duration::from_secs(10))
         .user_agent("FusionDesk-Plugin/0.3");
@@ -605,4 +636,37 @@ mod tests {
         }
         assert!(base64_decode("!!!").is_none());
     }
+}
+
+/// Only a deployment-configured, hash-pinned plugin may run. No network is
+/// exposed to this runtime and no user-supplied path comes from the RPC.
+pub fn local_translation(text: &str, from: &str, to: &str) -> Result<String, String> {
+    let path = std::path::PathBuf::from(
+        std::env::var_os("FUSIONDESK_POTEXT").ok_or("No local plugin configured")?,
+    );
+    if !path.is_absolute()
+        || path.extension().and_then(|v| v.to_str()) != Some("potext")
+        || !std::fs::symlink_metadata(&path).is_ok_and(|s| s.is_file())
+    {
+        return Err("Invalid local plugin".into());
+    }
+    let hash = std::env::var("FUSIONDESK_POTEXT_SHA256").map_err(|_| "Missing plugin hash")?;
+    let mut data = Vec::new();
+    std::fs::File::open(path)
+        .map_err(|e| e.to_string())?
+        .take((8 << 20) + 1)
+        .read_to_end(&mut data)
+        .map_err(|e| e.to_string())?;
+    if !format!("{:x}", Sha256::digest(&data)).eq_ignore_ascii_case(&hash) {
+        return Err("Local plugin integrity mismatch".into());
+    }
+    let mut engine = PluginEngine::offline()?;
+    let manifest = engine.load_potext(&data)?;
+    if manifest.id.is_empty()
+        || manifest.id == "unknown"
+        || !matches!(manifest.plugin_type.as_str(), "translate" | "")
+    {
+        return Err("Invalid translation plugin manifest".into());
+    }
+    engine.call_translate(text, from, to)
 }

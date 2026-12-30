@@ -31,8 +31,21 @@ pub fn run() -> Result<(), String> {
     let guard = SelfTriggerGuard::new();
     let stdin = std::io::stdin();
     let mut stdout = std::io::stdout().lock();
-    for line in stdin.lock().lines() {
-        let line = line.map_err(|e| format!("plugin stdin: {e}"))?;
+    use std::io::Read;
+    let mut input = stdin.lock();
+    loop {
+        let mut line = String::new();
+        let n = input
+            .by_ref()
+            .take((2 << 20) + 1)
+            .read_line(&mut line)
+            .map_err(|e| format!("plugin stdin: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        if n > 2 << 20 {
+            return Err("plugin request exceeds 2 MiB".into());
+        }
         if line.trim().is_empty() {
             continue;
         }
@@ -45,11 +58,34 @@ pub fn run() -> Result<(), String> {
                 "cmd": "services",
                 "instances": registry.instance_ids(),
             }),
+            "local_plugin" => {
+                let before = std::time::Instant::now();
+                let result = js::local_translation(
+                    req["text"].as_str().unwrap_or(""),
+                    req["from"].as_str().unwrap_or("auto"),
+                    req["to"].as_str().unwrap_or("zh-CN"),
+                );
+                serde_json::json!({"cmd":"translate","outcomes":[{
+                    "instance":"potext@local","ok":result.is_ok(),"text":result.as_deref().unwrap_or(""),
+                    "error":result.as_ref().err(),"elapsed_ms":before.elapsed().as_millis()
+                }]})
+            }
+            "selection_only" => match capture_current_selection(&guard) {
+                Ok(text) => serde_json::json!({"original":text}),
+                Err(e) => serde_json::json!({"error":e}),
+            },
             "translate" => {
                 let text = req.get("text").and_then(|t| t.as_str()).unwrap_or("");
                 let from = req.get("from").and_then(|t| t.as_str()).unwrap_or("auto");
                 let to = req.get("to").and_then(|t| t.as_str()).unwrap_or("zh-CN");
-                let outcomes = registry.translate_all(
+                let selected;
+                let providers = if let Some(id) = req.get("instance").and_then(|v| v.as_str()) {
+                    selected = registry.only(id).unwrap_or_default();
+                    &selected
+                } else {
+                    &registry
+                };
+                let outcomes = providers.translate_all(
                     &TranslateRequest::new(text, from, to),
                     &CancelToken::new(),
                     Duration::from_secs(20),

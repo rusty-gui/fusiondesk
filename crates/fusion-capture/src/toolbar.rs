@@ -2,7 +2,7 @@
 //! calls). After a drag selection finishes the overlay enters the
 //! *editing* phase instead of pinning immediately: a toolbar under the
 //! selection offers 贴图 (pin) / 复制 (copy) / 保存 (save) / 标注
-//! (annotate, reserved) / 取消 (cancel). The native layer only draws
+//! (annotate) / 取消 (cancel). The native layer only draws
 //! the rects computed here and forwards mouse/keyboard events; every
 //! layout, hit-test, enable/disable and key-mapping decision lives in
 //! this module so it is unit-testable off Windows.
@@ -12,9 +12,7 @@
 //! by the virtual-screen origin), as long as selection, bounds and
 //! hit points share it.
 //!
-//! Annotation UI is deliberately *not* in this round: the 标注 button
-//! is present but always disabled, carrying [`ANNOTATE_TOOLTIP`] so
-//! the reserved slot is discoverable without pretending to work.
+//! The native editor enables annotation when allowed by the feature profile.
 
 use crate::selection::{Point, Rect};
 
@@ -27,19 +25,21 @@ pub enum ToolbarAction {
     Copy,
     /// 保存 — write the crop as a BMP under Pictures/FusionDesk.
     Save,
-    /// 标注 — reserved for the annotation UI; always disabled for now.
+    /// 标注 — enabled by the native editor when markup is available.
     Annotate,
+    Translate,
     /// 取消 — abandon the capture.
     Cancel,
 }
 
 impl ToolbarAction {
     /// Buttons left-to-right, in display order.
-    pub const ALL: [ToolbarAction; 5] = [
+    pub const ALL: [ToolbarAction; 6] = [
         ToolbarAction::Pin,
         ToolbarAction::Copy,
         ToolbarAction::Save,
         ToolbarAction::Annotate,
+        ToolbarAction::Translate,
         ToolbarAction::Cancel,
     ];
 
@@ -50,6 +50,7 @@ impl ToolbarAction {
             ToolbarAction::Copy => "复制 (C)",
             ToolbarAction::Save => "保存 (S)",
             ToolbarAction::Annotate => "标注",
+            ToolbarAction::Translate => "在线翻译",
             ToolbarAction::Cancel => "取消 (Esc)",
         }
     }
@@ -74,7 +75,8 @@ impl ToolbarAction {
 }
 
 /// Tooltip on the reserved, disabled 标注 button.
-pub const ANNOTATE_TOOLTIP: &str = "标注功能即将推出（本轮未包含标注 UI）";
+pub const ANNOTATE_TOOLTIP: &str =
+    "标注  1 画笔  2 矩形  3 箭头  4 马赛克  5 填充  6 文字  0 选择  Z 撤销  Y 重做";
 
 // ---------------------------------------------------------------------------
 // Layout
@@ -85,7 +87,7 @@ pub const BUTTON_HEIGHT: i32 = 32;
 pub const BUTTON_GAP: i32 = 6;
 pub const BAR_PADDING: i32 = 8;
 /// Gap between the selection edge and the toolbar.
-pub const BAR_OFFSET: i32 = 8;
+pub const BAR_OFFSET: i32 = 5;
 /// Height of the red error strip drawn under the toolbar. Space for
 /// it is reserved during placement even when no error is showing, so
 /// an error appearing never makes the toolbar jump.
@@ -144,8 +146,8 @@ impl ToolbarLayout {
 
 /// Lay the toolbar out for `selection` inside `bounds` (the overlay).
 ///
-/// Placement: right-aligned under the selection; if the bar plus the
-/// reserved error strip does not fit below, above the selection
+/// Place the toolbar below the selection, aligned with its left edge. If it
+/// does not fit below, place it immediately above the selection
 /// instead; finally clamped inside `bounds` on both axes (tiny
 /// screens / edge selections). Buttons shrink (never below 24px)
 /// when `bounds` is narrower than the natural bar width.
@@ -163,19 +165,21 @@ pub fn layout_toolbar(selection: Rect, bounds: Rect) -> ToolbarLayout {
     // symmetric instead of leaving a dead strip on the right.
     let bar_w = n * btn_w + (n - 1) * BUTTON_GAP + 2 * BAR_PADDING;
 
-    // Horizontal: right edge aligned with the selection, clamped.
-    let mut x = sel.right() - bar_w;
+    // Horizontal: left edge aligned with the selection, clamped.
+    let mut x = sel.x;
     x = x.clamp(bounds.x, (bounds.right() - bar_w).max(bounds.x));
 
-    // Vertical: below if bar + reserved error strip fits, else above,
+    // Vertical: prefer below whenever the toolbar itself fits, else above,
     // then clamp (a selection filling the whole screen still gets a
     // reachable toolbar, overlapping the selection edge).
     let below_y = sel.bottom() + BAR_OFFSET;
-    let below_need = bar_h + ERROR_BAR_GAP + ERROR_BAR_HEIGHT;
+    let below_need = bar_h;
     let mut y = if below_y + below_need <= bounds.bottom() {
         below_y
-    } else {
+    } else if sel.y - BAR_OFFSET - bar_h >= bounds.y {
         sel.y - BAR_OFFSET - bar_h
+    } else {
+        sel.bottom() - bar_h - BAR_OFFSET
     };
     y = y.clamp(bounds.y, (bounds.bottom() - bar_h).max(bounds.y));
 
@@ -198,7 +202,11 @@ pub fn layout_toolbar(selection: Rect, bounds: Rect) -> ToolbarLayout {
 
     let error_bar = Rect::new(
         x,
-        (y + bar_h + ERROR_BAR_GAP).min((bounds.bottom() - ERROR_BAR_HEIGHT).max(bounds.y)),
+        if y + bar_h + ERROR_BAR_GAP + ERROR_BAR_HEIGHT <= bounds.bottom() {
+            y + bar_h + ERROR_BAR_GAP
+        } else {
+            (y - ERROR_BAR_GAP - ERROR_BAR_HEIGHT).max(bounds.y)
+        },
         bar_w,
         ERROR_BAR_HEIGHT,
     );
@@ -437,7 +445,14 @@ mod tests {
         let labels: Vec<_> = l.buttons.iter().map(|b| b.label()).collect();
         assert_eq!(
             labels,
-            ["贴图 (P)", "复制 (C)", "保存 (S)", "标注", "取消 (Esc)"]
+            [
+                "贴图 (P)",
+                "复制 (C)",
+                "保存 (S)",
+                "标注",
+                "在线翻译",
+                "取消 (Esc)"
+            ]
         );
         for b in &l.buttons {
             assert_eq!(
@@ -474,10 +489,10 @@ mod tests {
     }
 
     #[test]
-    fn layout_below_selection_right_aligned() {
+    fn layout_below_selection_left_aligned() {
         let sel = Rect::new(100, 100, 400, 300); // right=500, bottom=400
         let l = layout(sel);
-        assert_eq!(l.bar.right(), sel.right());
+        assert_eq!(l.bar.x, sel.x);
         assert_eq!(l.bar.y, sel.bottom() + BAR_OFFSET);
         assert_eq!(l.bar.height, BUTTON_HEIGHT + 2 * BAR_PADDING);
         // Buttons inside the bar, left-to-right, no overlap.
@@ -496,6 +511,16 @@ mod tests {
         assert_eq!(l.error_bar.height, ERROR_BAR_HEIGHT);
     }
 
+    #[test]
+    fn toolbar_needs_no_unused_error_space() {
+        let b = Rect::new(1920, 200, 1600, 900);
+        let h = BUTTON_HEIGHT + 2 * BAR_PADDING;
+        let sel = Rect::new(2090, b.bottom() - BAR_OFFSET - h - 100, 210, 100);
+        let layout = layout_toolbar(sel, b);
+        assert_eq!(layout.bar.bottom(), b.bottom());
+        assert_eq!(layout.bar.x, sel.x);
+        assert!(layout.error_bar.bottom() <= layout.bar.y);
+    }
     #[test]
     fn layout_flips_above_when_no_room_below() {
         // Selection bottom near the screen bottom: bar + reserved

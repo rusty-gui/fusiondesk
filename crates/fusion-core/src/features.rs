@@ -89,7 +89,7 @@ pub const CATALOGUE: &[FeatureSpec] = &[
         None,
         90,
     ),
-    spec(feature::OCR_LOCAL.0, WorkerKind::Ocr, &[], false, None, 90),
+    spec(feature::OCR_LOCAL.0, WorkerKind::Ocr, &[], true, None, 90),
     spec(
         feature::OCR_QRCODE.0,
         WorkerKind::Ocr,
@@ -101,7 +101,11 @@ pub const CATALOGUE: &[FeatureSpec] = &[
     spec(
         feature::PRIVACY_AUTO_MOSAIC.0,
         WorkerKind::Ocr,
-        &[feature::CAPTURE_ANNOTATE.0, feature::OCR_LOCAL.0],
+        &[
+            feature::CAPTURE_ANNOTATE.0,
+            feature::OCR_LOCAL.0,
+            feature::PIN_STATIC.0,
+        ],
         false,
         None,
         90,
@@ -141,7 +145,11 @@ pub const CATALOGUE: &[FeatureSpec] = &[
     spec(
         feature::TRANSLATE_SCREENSHOT.0,
         WorkerKind::Plugin,
-        &[feature::CAPTURE_BASIC.0, feature::TRANSLATE_SELECTION.0],
+        &[
+            feature::CAPTURE_BASIC.0,
+            feature::TRANSLATE_SELECTION.0,
+            feature::OCR_LOCAL.0,
+        ],
         true,
         Some("Alt+S"),
         45,
@@ -216,12 +224,10 @@ pub struct FeaturesFile {
     pub features: HashMap<String, FeatureConfig>,
     #[serde(default = "default_theme")]
     pub theme_id: String,
-    /// "full" | "reduced" | "off" — Apple-style UI motion (v1.2).
-    #[serde(default = "default_motion")]
-    pub motion_mode: String,
 }
-fn default_motion() -> String { "full".into() }
-fn default_theme() -> String { "default-dark".into() }
+fn default_theme() -> String {
+    "default-dark".into()
+}
 fn default_preset() -> String {
     "full".into()
 }
@@ -262,7 +268,6 @@ impl Default for FeaturesFile {
             media_idle_unload_secs: default_media_ttl(),
             features,
             theme_id: default_theme(),
-            motion_mode: default_motion(),
         }
     }
 }
@@ -270,15 +275,17 @@ impl Default for FeaturesFile {
 impl FeaturesFile {
     pub fn load(path: &std::path::Path) -> std::io::Result<Self> {
         match std::fs::read_to_string(path) {
-            Ok(text) => match serde_json::from_str(&text) {
-                Ok(cfg) => Ok(cfg),
-                Err(_) => {
-                    // Never silently re-enable defaults on corrupt config:
-                    // preserve the broken file for inspection.
-                    let _ = std::fs::rename(path, path.with_extension("json.corrupt"));
-                    Ok(Self::default())
+            Ok(text) => {
+                let cfg: Self = serde_json::from_str(&text)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                if cfg.schema_version != 1 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "Unsupported settings schema",
+                    ));
                 }
-            },
+                Ok(cfg)
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(e),
         }
@@ -294,6 +301,7 @@ impl FeaturesFile {
     }
 }
 
+#[derive(Clone)]
 pub struct FeatureEntry {
     pub spec: &'static FeatureSpec,
     pub state: FeatureState,
@@ -355,10 +363,63 @@ impl FeatureManager {
                 )
             })
             .collect();
-        Self {
+        let mut manager = Self {
             entries,
             worker_children: Vec::new(),
+        };
+        for s in CATALOGUE {
+            if manager.state(s.id) == Some(FeatureState::Disabled) {
+                let _ = manager.disable(s.id);
+            }
         }
+        manager
+    }
+
+    pub fn preset(&mut self, id: &str) -> Result<Vec<&'static str>, FeatureError> {
+        let wanted: &[&str] = match id {
+            "minimal" => &["translate.selection"],
+            "capture" => &[
+                "capture.basic",
+                "capture.annotate",
+                "capture.ui_snap",
+                "pin.static",
+            ],
+            "full" => &[
+                "translate.clipboard",
+                "privacy.inpaint",
+                "capture.scroll",
+                "capture.annotate",
+                "capture.ui_snap",
+                "pin.live_window",
+                "pin.ocr_select",
+                "privacy.auto_mosaic",
+                "ocr.qrcode",
+                "record.screen",
+                "translate.screenshot",
+                "translate.tts",
+                "translate.vocab",
+                "plugin.potext",
+            ],
+            _ => return Err(FeatureError::Unknown(id.to_owned())),
+        };
+        let mut target = FeatureManager::from_config(&FeaturesFile::default());
+        for spec in CATALOGUE {
+            if spec.id != "core.rpc" {
+                target.disable(spec.id)?;
+            }
+        }
+        for item in wanted {
+            target.enable(item)?;
+        }
+        let mut disabled = Vec::new();
+        for spec in CATALOGUE {
+            if target.state(spec.id) == Some(FeatureState::Disabled) {
+                disabled.extend(self.disable(spec.id)?);
+            } else {
+                self.enable(spec.id)?;
+            }
+        }
+        Ok(disabled)
     }
 
     /// Reap exited worker children; returns how many were removed.
@@ -366,9 +427,8 @@ impl FeatureManager {
     /// block the next capture.
     pub fn reap_dead_workers(&mut self) -> usize {
         let before = self.worker_children.len();
-        self.worker_children.retain_mut(|(_, child)| {
-            matches!(child.try_wait(), Ok(None))
-        });
+        self.worker_children
+            .retain_mut(|(_, child)| matches!(child.try_wait(), Ok(None)));
         before - self.worker_children.len()
     }
     pub fn track_worker(&mut self, kind: WorkerKind, child: std::process::Child) {
@@ -480,7 +540,9 @@ impl FeatureManager {
         // of truth; child ownership is tracked separately).
         let mut kinds: Vec<WorkerKind> = Vec::new();
         for (w, _) in &self.worker_children {
-            if !kinds.contains(w) { kinds.push(*w); }
+            if !kinds.contains(w) {
+                kinds.push(*w);
+            }
         }
         for worker in &kinds {
             if *worker == WorkerKind::Core {
@@ -492,7 +554,9 @@ impl FeatureManager {
                 .filter(|e| e.spec.worker == *worker && e.state != FeatureState::Disabled)
                 .collect();
             if related.is_empty() {
-                let pinned = self.entries.values()
+                let pinned = self
+                    .entries
+                    .values()
                     .any(|e| e.spec.worker == *worker && e.pin_count > 0);
                 if !pinned {
                     out.push(*worker);
@@ -583,6 +647,21 @@ mod tests {
     }
 
     #[test]
+    fn presets_reconcile_windows_tools() {
+        let mut m = FeatureManager::from_config(&FeaturesFile::default());
+        m.preset("full").unwrap();
+        for s in CATALOGUE {
+            assert!(m.ensure_ready(s.id).is_ok(), "{}", s.id);
+        }
+        m.disable("ocr.local").unwrap();
+        assert!(m.ensure_ready("translate.screenshot").is_err());
+        m.preset("minimal").unwrap();
+        for id in ["privacy.inpaint", "translate.clipboard", "capture.basic"] {
+            assert!(m.ensure_ready(id).is_err());
+        }
+    }
+
+    #[test]
     fn disabled_feature_refuses_work() {
         let mut m = manager();
         assert!(matches!(
@@ -598,11 +677,12 @@ mod tests {
     #[test]
     fn idle_worker_reaped_only_after_ttl_and_never_with_pins() {
         let mut m = manager();
-        #[cfg(unix)]
-        m.track_worker(WorkerKind::Capture,
-            std::process::Command::new("sleep").arg("5").spawn().unwrap());
-        #[cfg(not(unix))]
-        return;
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--list")
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        m.track_worker(WorkerKind::Capture, child);
         let t0 = Instant::now();
         m.job_started(feature::CAPTURE_BASIC.0, 1);
         assert!(m.reapable_workers(t0).is_empty());
@@ -618,6 +698,23 @@ mod tests {
         assert!(m
             .reapable_workers(t0 + Duration::from_secs(3600))
             .is_empty());
+        m.kill_all_workers();
+    }
+
+    #[test]
+    fn switching_presets_keeps_dependencies_consistent() {
+        let mut m = manager();
+        for preset in ["minimal", "full", "capture", "minimal"] {
+            m.preset(preset).unwrap();
+            for s in CATALOGUE {
+                if m.state(s.id) != Some(FeatureState::Disabled) {
+                    assert!(m.ensure_ready(s.id).is_ok())
+                }
+            }
+        }
+        assert!(m.ensure_ready("capture.basic").is_err());
+        assert!(m.ensure_ready("translate.selection").is_ok());
+        assert!(m.preset("invalid").is_err());
     }
 
     #[test]
@@ -628,10 +725,5 @@ mod tests {
         assert_eq!(back.features.len(), CATALOGUE.len());
         assert!(back.features[feature::CAPTURE_BASIC.0].enabled);
         assert!(!back.features[feature::RECORD_SCREEN.0].enabled);
-        assert_eq!(back.motion_mode, "full");
-        // Old config without motion_mode loads as full.
-        let old: FeaturesFile =
-            serde_json::from_str(r#"{"schema_version":1,"features":{}}"#).unwrap();
-        assert_eq!(old.motion_mode, "full");
     }
 }

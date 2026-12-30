@@ -9,13 +9,8 @@
 //!
 //! This module only drives the pure-logic state machines in
 //! selection/toolbar/pin/annotate; it contains no geometry of its own.
-//! Flow: freeze screen -> drag selection -> *editing* phase with the
-//! completion toolbar (贴图 P / 复制 C / 保存 S / 标注 reserved /
-//! 取消 Esc, Enter = 贴图) -> execute the chosen action. A failed
-//! copy/save keeps the overlay in the editing phase with a red error
-//! strip under the toolbar, ready to retry. Annotation UI is not in
-//! this round; the 标注 button is disabled with an explanatory
-//! tooltip (see toolbar::ANNOTATE_TOOLTIP).
+//! Selection and annotation use physical pixels. A region-only caller takes the
+//! crop directly, without writing the image to the clipboard or disk.
 
 use crate::image::FrameBuffer;
 use crate::pin::{PinAction, PinState};
@@ -111,7 +106,10 @@ mod gdi {
     };
 
     pub fn capture_virtual_screen() -> Result<CapturedFrame, String> {
-        let rect = super::virtual_screen_rect();
+        region(super::virtual_screen_rect())
+    }
+
+    pub fn region(rect: crate::Rect) -> Result<CapturedFrame, String> {
         if rect.width <= 0 || rect.height <= 0 {
             return Err("virtual screen has no area".into());
         }
@@ -123,6 +121,12 @@ mod gdi {
             let mem_dc = CreateCompatibleDC(screen_dc);
             let bmp = CreateCompatibleBitmap(screen_dc, rect.width, rect.height);
             if mem_dc.is_null() || bmp.is_null() {
+                if !bmp.is_null() {
+                    DeleteObject(bmp);
+                }
+                if !mem_dc.is_null() {
+                    DeleteDC(mem_dc);
+                }
                 ReleaseDC(std::ptr::null_mut(), screen_dc);
                 return Err("CreateCompatibleDC/Bitmap failed".into());
             }
@@ -157,6 +161,7 @@ mod gdi {
             };
             let stride = (rect.width as usize) * 4;
             let mut pixels = vec![0u8; stride * rect.height as usize];
+            SelectObject(mem_dc, old);
             let lines = GetDIBits(
                 mem_dc,
                 bmp,
@@ -166,7 +171,6 @@ mod gdi {
                 &mut info,
                 DIB_RGB_COLORS,
             );
-            SelectObject(mem_dc, old);
             DeleteObject(bmp);
             DeleteDC(mem_dc);
             ReleaseDC(std::ptr::null_mut(), screen_dc);
@@ -343,48 +347,54 @@ struct OverlayState {
     /// Post-selection editing phase (toolbar); inactive while dragging.
     editor: EditorState,
     outcome: Option<OverlayOutcome>,
-    /// User motion setting + toolbar entrance / hover animations.
-    /// Animations start only after the freeze + selection, so the
-    /// capture path itself has zero animation delay.
-    motion: crate::motion::MotionMode,
-    toolbar_anim: crate::motion::Anim,
-    hover_anim: crate::motion::Anim,
-    hover_entering: bool,
+    region_only: bool,
+    allow_pin: bool,
+    allow_markup: bool,
+    draft: Option<(Point, Vec<u16>)>,
+    tool: u8,
+    marks: crate::AnnotationDoc,
+    stroke: Vec<Point>,
+    preview: Option<FrameBuffer>,
 }
 
-/// Read `motion_mode` from features.json (same config core writes),
-/// env `FUSIONDESK_MOTION` wins. Minimal scan: capture has no serde
-/// dependency by design.
-fn motion_mode() -> crate::motion::MotionMode {
-    if let Ok(v) = std::env::var("FUSIONDESK_MOTION") {
-        if let Some(m) = crate::motion::MotionMode::from_str(v.trim()) {
-            return m;
-        }
-    }
-    let path = std::env::var("FUSIONDESK_CONFIG").map(std::path::PathBuf::from).unwrap_or_else(|_| {
-        let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".into());
-        std::path::Path::new(&base).join("FusionDesk").join("features.json")
-    });
-    if let Ok(text) = std::fs::read_to_string(path) {
-        if let Some(at) = text.find("\"motion_mode\"") {
-            let rest = &text[at..];
-            for name in ["full", "reduced", "off"] {
-                if rest[..rest.len().min(64)].contains(&format!("\"{name}\"")) {
-                    return crate::motion::MotionMode::from_str(name).unwrap();
-                }
-            }
-        }
-    }
-    crate::motion::MotionMode::Full
+#[test]
+fn toolbar_anchor_is_local_even_when_the_desktop_origin_is_negative() {
+    let mut editor = EditorState::new();
+    editor.begin_editing(Rect::new(50, 40, 160, 100));
+    let overlay = OverlayState {
+        captured: CapturedFrame {
+            frame: FrameBuffer::new(4096, 768),
+            origin: Point { x: -1440, y: -240 },
+            source: CaptureSource::Gdi,
+        },
+        selection: SelectionState::Idle,
+        editor,
+        outcome: None,
+        region_only: false,
+        allow_pin: true,
+        allow_markup: true,
+        draft: None,
+        tool: 0,
+        marks: crate::AnnotationDoc::new(),
+        stroke: Vec::new(),
+        preview: None,
+    };
+    let bar = overlay.layout().unwrap();
+    assert_eq!(bar.bar.x, 1490);
+    assert_eq!(bar.bar.y, 380 + crate::toolbar::BAR_OFFSET);
+    let pin = bar
+        .buttons
+        .iter()
+        .find(|b| b.action == ToolbarAction::Pin)
+        .unwrap();
+    assert_eq!(
+        bar.action_at(Point {
+            x: pin.rect.x + 2,
+            y: pin.rect.y + 2
+        }),
+        Some(ToolbarAction::Pin)
+    );
 }
-
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
 impl OverlayState {
     /// Overlay-local bounds (origin at 0,0; the window sits at the
     /// virtual-screen origin, which may be negative).
@@ -409,20 +419,187 @@ impl OverlayState {
 
     /// Crop the frozen frame to a screen-coords selection.
     fn crop(&self, rect: Rect) -> FrameBuffer {
-        self.captured.frame.crop(self.to_local(rect))
+        self.preview
+            .clone()
+            .unwrap_or_else(|| self.captured.frame.crop(self.to_local(rect)))
+    }
+
+    fn layout(&self) -> Option<crate::toolbar::ToolbarLayout> {
+        let screen = self.editor.selection()?;
+        let mut bounds = self.local_bounds();
+        unsafe {
+            use windows_sys::Win32::Graphics::Gdi::{
+                GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+            };
+            let anchor = windows_sys::Win32::Foundation::POINT {
+                x: screen.x,
+                y: screen.bottom() - 1,
+            };
+            let monitor = MonitorFromPoint(anchor, MONITOR_DEFAULTTONEAREST);
+            let mut info: MONITORINFO = std::mem::zeroed();
+            info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(monitor, &mut info) != 0 {
+                let r = info.rcMonitor;
+                let area =
+                    self.to_local(Rect::new(r.left, r.top, r.right - r.left, r.bottom - r.top));
+                if let Some(clip) = bounds.intersect(area) {
+                    bounds = clip;
+                }
+            }
+        }
+        let mut bar = crate::toolbar::layout_toolbar(self.to_local(screen), bounds);
+        for b in &mut bar.buttons {
+            if b.action == ToolbarAction::Annotate {
+                b.enabled = self.allow_markup;
+            }
+            if b.action == ToolbarAction::Translate {
+                b.enabled = self.allow_pin && PIN_TRANSLATE.get().is_some();
+            }
+            if b.action == ToolbarAction::Pin {
+                b.enabled = self.allow_pin;
+            }
+        }
+        Some(bar)
+    }
+
+    fn refresh(&mut self) {
+        self.preview = None;
+        if !self.marks.is_empty() {
+            if let Some(rect) = self.editor.selection() {
+                let mut frame = self.captured.frame.crop(self.to_local(rect));
+                for item in self.marks.items() {
+                    if let crate::AnnotationItem::Text {
+                        pos,
+                        text,
+                        color,
+                        size,
+                    } = item
+                    {
+                        let region =
+                            Rect::new(pos.x, pos.y, (rect.width - pos.x).max(1), *size as i32);
+                        if crate::windows::draw_text_system_font(&mut frame, region, text, *color)
+                            .is_err()
+                        {
+                            item.rasterize(&mut frame);
+                        }
+                    } else {
+                        item.rasterize(&mut frame);
+                    }
+                }
+                self.preview = Some(frame);
+            }
+        }
+    }
+
+    fn commit_text(&mut self) {
+        if let Some((pos, units)) = self.draft.take() {
+            let text = String::from_utf16_lossy(&units);
+            if !text.trim().is_empty() && self.marks.items().len() < 256 {
+                self.marks.add(crate::AnnotationItem::Text {
+                    pos,
+                    text,
+                    size: 26,
+                    color: crate::Color::RED,
+                });
+                self.refresh();
+            }
+        }
+    }
+
+    fn draw_point(&mut self, p: Point) {
+        if let Some(r) = self.editor.selection() {
+            let point = Point {
+                x: (p.x - r.x).clamp(0, r.width - 1),
+                y: (p.y - r.y).clamp(0, r.height - 1),
+            };
+            if self.tool != 1 {
+                self.stroke.truncate(1);
+            }
+            if self.stroke.len() < 8192 && self.stroke.last() != Some(&point) {
+                self.stroke.push(point);
+            }
+        }
+    }
+    fn finish_stroke(&mut self, p: Point) {
+        use crate::{AnnotationItem as Item, Color};
+        self.draw_point(p);
+        let points = std::mem::take(&mut self.stroke);
+        if points.len() < 2 || self.marks.items().len() >= 256 {
+            return;
+        }
+        let from = points[0];
+        let to = *points.last().unwrap();
+        let rect = Rect::from_points(from, to);
+        let color = Color::RED;
+        self.marks.add(match self.tool {
+            2 => Item::Rect {
+                rect,
+                color,
+                width: 3,
+            },
+            3 => Item::Arrow {
+                from,
+                to,
+                color,
+                width: 3,
+            },
+            5 => Item::Inpaint { rect },
+            4 => Item::Mosaic { rect, block: 12 },
+            _ => Item::Pen {
+                points,
+                color,
+                width: 3,
+            },
+        });
+        self.refresh();
     }
 }
 
 static OVERLAY: Mutex<Option<OverlayState>> = Mutex::new(None);
 
+/// Adapter supplied by the executable to avoid a capture → OCR dependency cycle.
+pub trait PinText: Send {
+    fn down(&mut self, x: i32, y: i32);
+    fn drag(&mut self, x: i32, y: i32);
+    fn up(&mut self);
+    fn all(&mut self);
+    fn selected(&self) -> String;
+    fn boxes(&self) -> Vec<Rect>;
+}
+pub type PinTranslator = fn(&FrameBuffer, &str) -> Result<FrameBuffer, String>;
+pub static PIN_TRANSLATE: std::sync::OnceLock<PinTranslator> = std::sync::OnceLock::new();
+static TRANSLATE_AFTER_PIN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+pub type PinReader = fn(&FrameBuffer) -> Result<Box<dyn PinText>, String>;
+pub static PIN_READER: std::sync::OnceLock<PinReader> = std::sync::OnceLock::new();
+#[derive(Clone, Copy)]
+pub struct OverlayColors {
+    pub border: u32,
+    pub bar: u32,
+    pub accent: u32,
+    pub button: u32,
+    pub text: u32,
+    pub width: i32,
+}
+pub static COLORS: std::sync::OnceLock<OverlayColors> = std::sync::OnceLock::new();
+fn colors() -> OverlayColors {
+    COLORS.get().copied().unwrap_or(OverlayColors {
+        border: 0x00F6823B,
+        bar: 0x002B1B18,
+        accent: 0x00F6823B,
+        button: 0x00453B33,
+        text: 0xffffff,
+        width: 2,
+    })
+}
+pub static INPAINT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub static SNAP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 struct PinWindowState {
-    image: FrameBuffer,
+    original: Option<std::sync::Arc<FrameBuffer>>,
+    image: std::sync::Arc<FrameBuffer>,
+    words: Option<Box<dyn PinText>>,
+    pending: bool,
     pin: PinState,
-    motion: crate::motion::MotionMode,
-    entrance: crate::motion::Anim,
-    /// Resting geometry the entrance scale animates around.
-    rest_pos: FPoint,
-    rest_size: (u32, u32),
 }
 
 static PINS: Mutex<Vec<(isize, PinWindowState)>> = Mutex::new(Vec::new());
@@ -436,6 +613,44 @@ fn wide(s: &str) -> Vec<u16> {
 /// screen coordinates, or None when the flow ended via copy, save or
 /// cancel (only pinning leaves a window behind to report on).
 pub fn run_capture_flow() -> Result<Option<Rect>, String> {
+    capture_with_options(true, true)
+}
+
+pub fn capture_with_options(pin: bool, markup: bool) -> Result<Option<Rect>, String> {
+    if let Some((rect, frame)) = select_frame(false, pin, markup)? {
+        pin_window::open(
+            frame,
+            FPoint {
+                x: rect.x as f32,
+                y: rect.y as f32,
+            },
+        )?;
+        return Ok(Some(rect));
+    }
+    Ok(None)
+}
+
+pub fn scroll_region() -> Result<(Rect, FrameBuffer), String> {
+    select_frame(true, false, false)?.ok_or_else(|| "Selection cancelled".into())
+}
+pub fn read_region(rect: Rect) -> Result<FrameBuffer, String> {
+    if virtual_screen_rect().intersect(rect) != Some(rect) {
+        return Err("Display geometry changed".into());
+    }
+    gdi::region(rect).map(|f| f.frame)
+}
+
+pub fn region() -> Result<FrameBuffer, String> {
+    select_frame(true, false, false)?
+        .map(|(_, f)| f)
+        .ok_or_else(|| "Selection cancelled".into())
+}
+
+fn select_frame(
+    region_only: bool,
+    allow_pin: bool,
+    allow_markup: bool,
+) -> Result<Option<(Rect, FrameBuffer)>, String> {
     init_dpi_awareness();
     let captured = capture_virtual_screen()?;
     let bounds = Rect {
@@ -449,10 +664,14 @@ pub fn run_capture_flow() -> Result<Option<Rect>, String> {
         selection: SelectionState::Idle,
         editor: EditorState::new(),
         outcome: None,
-        motion: motion_mode(),
-        toolbar_anim: crate::motion::Anim::done(),
-        hover_anim: crate::motion::Anim::done(),
-        hover_entering: false,
+        region_only,
+        allow_pin,
+        allow_markup,
+        draft: None,
+        tool: 0,
+        marks: crate::AnnotationDoc::new(),
+        stroke: Vec::new(),
+        preview: None,
     });
     let outcome = overlay::run(bounds);
     // Take the state out *before* opening any pin window: the crop is
@@ -462,20 +681,9 @@ pub fn run_capture_flow() -> Result<Option<Rect>, String> {
     let outcome = outcome?; // GetMessageW error etc.; state already freed
     match outcome {
         OverlayOutcome::Pin(rect) => {
-            if let Some(state) = state {
-                let crop = state.crop(rect);
-                drop(state); // release the frozen frame before pinning
-                if !crop.is_empty() {
-                    pin_window::open(
-                        crop,
-                        FPoint {
-                            x: rect.x as f32,
-                            y: rect.y as f32,
-                        },
-                    )?;
-                }
-            }
-            Ok(Some(rect))
+            let mut s = state.ok_or("Missing capture state")?;
+            let frame = s.preview.take().unwrap_or_else(|| s.crop(rect));
+            Ok(Some((rect, frame)))
         }
         OverlayOutcome::Completed | OverlayOutcome::Cancelled => Ok(None),
     }
@@ -483,7 +691,39 @@ pub fn run_capture_flow() -> Result<Option<Rect>, String> {
 
 /// The user's Pictures folder (known-folder path, so OneDrive
 /// redirection is honored), falling back to `%USERPROFILE%\Pictures`.
-fn pictures_dir() -> Result<std::path::PathBuf, String> {
+pub struct CaptureOptions {
+    pub font: String,
+    pub size: i32,
+    pub mag: bool,
+    pub hints: bool,
+    pub shadows: bool,
+    pub active: u32,
+    pub idle: u32,
+    pub folder: Option<std::path::PathBuf>,
+    pub radius: i32,
+}
+pub static OPTIONS: std::sync::OnceLock<CaptureOptions> = std::sync::OnceLock::new();
+fn prefs() -> &'static CaptureOptions {
+    OPTIONS.get_or_init(|| CaptureOptions {
+        font: "Microsoft YaHei UI".into(),
+        size: 18,
+        mag: true,
+        hints: true,
+        shadows: true,
+        active: 0xff7a20,
+        idle: 0,
+        folder: None,
+        radius: 8,
+    })
+}
+pub fn save_dir() -> Result<std::path::PathBuf, String> {
+    if let Some(folder) = &prefs().folder {
+        return Ok(folder.clone());
+    }
+    Ok(pictures_dir()?.join("FusionDesk"))
+}
+
+pub fn pictures_dir() -> Result<std::path::PathBuf, String> {
     use windows_sys::Win32::System::Com::CoTaskMemFree;
     use windows_sys::Win32::UI::Shell::{FOLDERID_Pictures, SHGetKnownFolderPath};
     unsafe {
@@ -518,7 +758,7 @@ pub fn save_to_pictures(frame: &FrameBuffer) -> Result<std::path::PathBuf, Strin
     if frame.is_empty() {
         return Err("保存失败：选区为空".into());
     }
-    let dir = pictures_dir()?.join("FusionDesk");
+    let dir = save_dir()?;
     std::fs::create_dir_all(&dir)
         .map_err(|e| format!("保存失败：无法创建目录 {}（{e}）", dir.display()))?;
     let mut now: SYSTEMTIME = unsafe { std::mem::zeroed() };
@@ -554,9 +794,8 @@ mod overlay {
     use windows_sys::Win32::Graphics::Gdi::{
         BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
         FillRect, InvalidateRect, LineTo, MoveToEx, RoundRect, SelectObject, SetBkMode,
-        SetTextColor, StretchDIBits, TextOutW, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-        CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS,
-        DT_CENTER,
+        SetTextColor, StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY,
+        CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER,
         DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, FW_NORMAL,
         OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
     };
@@ -567,22 +806,27 @@ mod overlay {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
-        GetMessageW, KillTimer, LoadCursorW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
-        SetLayeredWindowAttributes, SetTimer, ShowWindow, TranslateMessage, IDC_CROSS, LWA_ALPHA,
-        MSG, SW_SHOW, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-        WM_PAINT, WM_RBUTTONDOWN, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+        GetMessageW, LoadCursorW, PostQuitMessage, RegisterClassW, SetForegroundWindow, ShowWindow,
+        TranslateMessage, IDC_CROSS, MSG, SW_SHOW, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN,
+        WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONDOWN, WNDCLASSW, WS_EX_TOOLWINDOW,
         WS_EX_TOPMOST, WS_POPUP,
     };
-
-    /// Animation frame timer; exists only while an animation runs.
-    const ANIM_TIMER: usize = 1;
-    unsafe fn arm_anim_timer(hwnd: HWND) {
-        SetTimer(hwnd, ANIM_TIMER, 16, None);
-    }
 
     /// Not exported by windows-sys 0.59; the documented value.
     const WM_MOUSELEAVE: u32 = 0x02A3;
 
+    // Queued mouse messages retain the exact press/release positions even
+    // when the compositor is still displaying a previous frame.
+    unsafe fn event_point(hwnd: HWND, lp: LPARAM) -> Point {
+        let mut p = POINT {
+            x: lp as i16 as i32,
+            y: (lp >> 16) as i16 as i32,
+        };
+        if windows_sys::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut p) == 0 {
+            return cursor_screen();
+        }
+        Point { x: p.x, y: p.y }
+    }
     fn cursor_screen() -> Point {
         let mut pt: POINT = unsafe { std::mem::zeroed() };
         unsafe { GetCursorPos(&mut pt) };
@@ -621,11 +865,20 @@ mod overlay {
                 }
                 DestroyWindow(hwnd);
             }
-            ToolbarAction::Pin => {
+            ToolbarAction::Pin | ToolbarAction::Translate => {
                 let mut finish = false;
                 if let Ok(mut guard) = OVERLAY.lock() {
                     if let Some(s) = guard.as_mut() {
-                        if let Some(rect) = s.editor.selection().filter(|r| !r.is_empty()) {
+                        if let Some(rect) = s
+                            .editor
+                            .selection()
+                            .filter(|_| s.allow_pin)
+                            .filter(|r| !r.is_empty())
+                        {
+                            super::TRANSLATE_AFTER_PIN.store(
+                                action == ToolbarAction::Translate,
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
                             s.outcome = Some(OverlayOutcome::Pin(rect));
                             finish = true;
                         }
@@ -681,8 +934,68 @@ mod overlay {
                 }
             }
             ToolbarAction::Annotate => {
-                // Reserved slot, disabled until the annotation UI
-                // lands; clicks/keys never produce this action.
+                use windows_sys::Win32::UI::WindowsAndMessaging::*;
+                let menu = CreatePopupMenu();
+                if menu.is_null() {
+                    return;
+                }
+                let active = OVERLAY.lock().unwrap().as_ref().map(|s| s.tool);
+                for (i, name) in [
+                    "选择   0",
+                    "画笔   1",
+                    "矩形   2",
+                    "箭头   3",
+                    "马赛克   4",
+                    "填充   5",
+                    "文字   6",
+                    "撤销   Z",
+                    "重做   Y",
+                ]
+                .iter()
+                .enumerate()
+                {
+                    if i == 5 && !super::INPAINT.load(std::sync::atomic::Ordering::Relaxed) {
+                        continue;
+                    }
+                    AppendMenuW(
+                        menu,
+                        if active == Some(i as u8) {
+                            MF_CHECKED
+                        } else {
+                            MF_STRING
+                        },
+                        i + 1,
+                        wide(name).as_ptr(),
+                    );
+                }
+                let p = cursor_screen();
+                let id = TrackPopupMenu(
+                    menu,
+                    TPM_RETURNCMD | TPM_NONOTIFY,
+                    p.x,
+                    p.y,
+                    0,
+                    hwnd,
+                    std::ptr::null(),
+                );
+                DestroyMenu(menu);
+                if let Some(s) = OVERLAY.lock().unwrap().as_mut() {
+                    if s.allow_markup {
+                        match id {
+                            1..=7 => s.tool = (id - 1) as u8,
+                            8 => {
+                                s.marks.undo();
+                                s.refresh()
+                            }
+                            9 => {
+                                s.marks.redo();
+                                s.refresh()
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                InvalidateRect(hwnd, std::ptr::null(), 0);
             }
         }
     }
@@ -691,13 +1004,16 @@ mod overlay {
         unsafe {
             match msg {
                 WM_LBUTTONDOWN => {
-                    let p = cursor_screen();
+                    let p = event_point(hwnd, lparam);
                     let mut action = None;
+                    let mut clear_previous = false;
                     let mut start_drag = false;
+                    let mut drawing = false;
                     if let Ok(mut guard) = OVERLAY.lock() {
                         if let Some(s) = guard.as_mut() {
+                            s.commit_text();
                             if s.editor.is_editing() {
-                                let layout = s.editor.layout(s.local_bounds());
+                                let layout = s.layout();
                                 let local = to_local(p, s.captured.origin);
                                 match layout.as_ref().and_then(|l| s.editor.click(l, local)) {
                                     Some(a) => action = Some(a),
@@ -711,8 +1027,34 @@ mod overlay {
                                             .as_ref()
                                             .map(|l| l.bar.contains(local))
                                             .unwrap_or(false);
-                                        if !on_bar {
+                                        if !on_bar
+                                            && s.tool != 0
+                                            && s.editor.selection().is_some_and(|r| r.contains(p))
+                                        {
+                                            if s.tool == 6 {
+                                                if let Some(r) = s.editor.selection() {
+                                                    s.draft = Some((
+                                                        Point {
+                                                            x: p.x - r.x,
+                                                            y: (p.y - r.y)
+                                                                .min((r.height - 26).max(0)),
+                                                        },
+                                                        Vec::new(),
+                                                    ));
+                                                }
+                                                InvalidateRect(hwnd, std::ptr::null(), 0);
+                                                return 0;
+                                            }
+                                            s.stroke.clear();
+                                            s.draw_point(p);
+                                            drawing = true;
+                                        } else if !on_bar {
+                                            s.tool = 0;
+                                            s.stroke.clear();
+                                            s.marks.clear();
+                                            s.preview = None;
                                             s.editor.restart_selecting();
+                                            clear_previous = true;
                                             start_drag = true;
                                         }
                                     }
@@ -733,47 +1075,79 @@ mod overlay {
                     }
                     if let Some(action) = action {
                         execute_action(hwnd, action);
-                    } else if start_drag {
+                    } else if start_drag || drawing {
                         SetCapture(hwnd);
-                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                        if clear_previous || drawing {
+                            InvalidateRect(hwnd, std::ptr::null(), 0);
+                        }
                     }
                     0
                 }
                 WM_MOUSEMOVE => {
                     track_leave(hwnd);
-                    let p = cursor_screen();
+                    let p = event_point(hwnd, lparam);
                     let mut repaint = false;
                     if let Ok(mut guard) = OVERLAY.lock() {
                         if let Some(s) = guard.as_mut() {
-                            if s.selection.is_dragging() {
+                            if !s.editor.is_editing() {
+                                let last = LAST.replace(Some(p));
+                                if let Some(prev) = last.filter(|prev| monitor(*prev) == monitor(p))
+                                {
+                                    if super::prefs().mag {
+                                        for pt in [prev, p] {
+                                            let pt = to_local(pt, s.captured.origin);
+                                            InvalidateRect(
+                                                hwnd,
+                                                &win_rect(Rect::new(
+                                                    pt.x - 400,
+                                                    pt.y - 320,
+                                                    800,
+                                                    640,
+                                                )),
+                                                0,
+                                            );
+                                        }
+                                    }
+                                } else {
+                                    repaint = true;
+                                }
+                            }
+                            if !s.stroke.is_empty() {
+                                s.draw_point(p);
+                                repaint = true;
+                            } else if s.selection.is_dragging() {
                                 let bounds = Rect::new(
                                     s.captured.origin.x,
                                     s.captured.origin.y,
                                     s.captured.frame.width as i32,
                                     s.captured.frame.height as i32,
                                 );
+                                let before = s.selection.rect();
                                 s.selection.mouse_move(p, bounds);
-                                repaint = true;
+                                for rect in [before, s.selection.rect()].into_iter().flatten() {
+                                    let r = s.to_local(rect);
+                                    InvalidateRect(
+                                        hwnd,
+                                        &win_rect(Rect::new(
+                                            r.x - 24,
+                                            r.y - 70,
+                                            r.width.max(540) + 48,
+                                            r.height + 98,
+                                        )),
+                                        0,
+                                    );
+                                }
                             } else if s.editor.is_editing() {
                                 // Hover hit-test (incl. disabled 标注
                                 // for its tooltip); repaint on change.
-                                if let Some(layout) = s.editor.layout(s.local_bounds()) {
+                                if let Some(layout) = s.layout() {
                                     let local = to_local(p, s.captured.origin);
                                     repaint = s.editor.update_hover(&layout, local);
-                                    if repaint {
-                                        s.hover_entering = s.editor.hover().is_some();
-                                        s.hover_anim = crate::motion::Anim::new(
-                                            super::now_ms(),
-                                            crate::motion::MICRO_MS,
-                                            s.motion,
-                                        );
-                                    }
                                 }
                             }
                         }
                     }
                     if repaint {
-                        arm_anim_timer(hwnd);
                         InvalidateRect(hwnd, std::ptr::null(), 0);
                     }
                     0
@@ -783,43 +1157,17 @@ mod overlay {
                     if let Ok(mut guard) = OVERLAY.lock() {
                         if let Some(s) = guard.as_mut() {
                             repaint = s.editor.clear_hover();
-                            if repaint {
-                                s.hover_entering = false;
-                                s.hover_anim = crate::motion::Anim::new(
-                                    super::now_ms(),
-                                    crate::motion::MICRO_MS,
-                                    s.motion,
-                                );
-                            }
                         }
                     }
                     if repaint {
-                        arm_anim_timer(hwnd);
                         InvalidateRect(hwnd, std::ptr::null(), 0);
                     }
                     0
                 }
-                WM_TIMER => {
-                    let now = super::now_ms();
-                    let running = OVERLAY
-                        .lock()
-                        .ok()
-                        .and_then(|g| {
-                            g.as_ref().map(|s| {
-                                s.toolbar_anim.is_running(now)
-                                    || s.hover_anim.is_running(now)
-                            })
-                        })
-                        .unwrap_or(false);
-                    InvalidateRect(hwnd, std::ptr::null(), 0);
-                    if !running {
-                        KillTimer(hwnd, ANIM_TIMER);
-                    }
-                    0
-                }
                 WM_LBUTTONUP => {
-                    let p = cursor_screen();
+                    let p = event_point(hwnd, lparam);
                     ReleaseCapture();
+                    let mut done = false;
                     if let Ok(mut guard) = OVERLAY.lock() {
                         if let Some(s) = guard.as_mut() {
                             let bounds = Rect::new(
@@ -831,25 +1179,122 @@ mod overlay {
                             // Selection finished -> editing phase with
                             // toolbar. No immediate pin any more. A
                             // plain click (no area) stays selecting.
-                            if let Some(rect) = s.selection.mouse_up(p, bounds) {
-                                s.editor.begin_editing(rect);
-                                s.toolbar_anim = crate::motion::Anim::new(
-                                    super::now_ms(),
-                                    crate::motion::STATE_MS,
-                                    s.motion,
-                                );
+                            if !s.stroke.is_empty() {
+                                s.finish_stroke(p);
+                            } else if let Some(rect) = s.selection.mouse_up(p, bounds) {
+                                if s.region_only {
+                                    s.outcome = Some(OverlayOutcome::Pin(rect));
+                                    done = true;
+                                } else {
+                                    s.editor.begin_editing(rect);
+                                }
                             }
                         }
                     }
-                    arm_anim_timer(hwnd);
-                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                    if done {
+                        DestroyWindow(hwnd);
+                    } else {
+                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                    }
                     0
                 }
                 WM_RBUTTONDOWN => {
                     execute_action(hwnd, ToolbarAction::Cancel);
                     0
                 }
+                windows_sys::Win32::UI::WindowsAndMessaging::WM_CHAR => {
+                    if let Some(s) = OVERLAY.lock().unwrap().as_mut() {
+                        if let Some((_, buf)) = s.draft.as_mut() {
+                            if wparam == 8 {
+                                if matches!(buf.pop(), Some(0xdc00..=0xdfff)) {
+                                    buf.pop();
+                                }
+                            } else if (32..=65535).contains(&wparam) && buf.len() < 256 {
+                                buf.push(wparam as u16);
+                            }
+                            InvalidateRect(hwnd, std::ptr::null(), 0);
+                        }
+                    }
+                    0
+                }
                 WM_KEYDOWN => {
+                    if let Some(s) = OVERLAY.lock().unwrap().as_mut() {
+                        if s.draft.is_some() {
+                            if wparam == 27 {
+                                s.draft = None;
+                            } else if wparam == 13 {
+                                s.commit_text();
+                            }
+                            InvalidateRect(hwnd, std::ptr::null(), 0);
+                            return 0;
+                        }
+                    }
+                    if super::prefs().mag && matches!(wparam, 16 | 67) {
+                        if let Some(s) = OVERLAY.lock().unwrap().as_ref() {
+                            if !s.editor.is_editing() {
+                                if wparam == 16 {
+                                    if lparam & (1 << 30) == 0 {
+                                        RGB_MODE.set(!RGB_MODE.get());
+                                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                                    }
+                                } else {
+                                    let _ = crate::desktop::copy_text(&color(s, cursor_screen()));
+                                }
+                                return 0;
+                            }
+                        }
+                    }
+                    if wparam == 9 && super::SNAP.load(std::sync::atomic::Ordering::Relaxed) {
+                        if let Some(r) = crate::desktop::snap_window(
+                            hwnd as isize,
+                            cursor_screen(),
+                            windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState(16) < 0,
+                        ) {
+                            if let Some(s) = OVERLAY.lock().unwrap().as_mut() {
+                                if !s.region_only {
+                                    if let Some(rect) = r.intersect(super::virtual_screen_rect()) {
+                                        s.marks.clear();
+                                        s.stroke.clear();
+                                        s.preview = None;
+                                        s.tool = 0;
+                                        s.editor.begin_editing(rect);
+                                        InvalidateRect(hwnd, std::ptr::null(), 0);
+                                    }
+                                }
+                            }
+                        }
+                        return 0;
+                    }
+                    if let Some(s) = OVERLAY.lock().unwrap().as_mut() {
+                        if let Some(mut r) = s.editor.selection() {
+                            if s.allow_markup
+                                && ((0x30..=0x34).contains(&wparam)
+                                    || wparam == 0x36
+                                    || (wparam == 0x35
+                                        && super::INPAINT
+                                            .load(std::sync::atomic::Ordering::Relaxed)))
+                            {
+                                s.tool = (wparam - 0x30) as u8;
+                            } else if s.allow_markup && matches!(wparam, 89 | 90) {
+                                if wparam == 90 {
+                                    s.marks.undo();
+                                } else {
+                                    s.marks.redo();
+                                }
+                                s.refresh();
+                            } else if (37..=40).contains(&wparam) {
+                                r.x += (wparam == 39) as i32 - (wparam == 37) as i32;
+                                r.y += (wparam == 40) as i32 - (wparam == 38) as i32;
+                                let bounds = s.local_bounds();
+                                let origin = s.captured.origin;
+                                r.x = r.x.clamp(origin.x, origin.x + bounds.width - r.width);
+                                r.y = r.y.clamp(origin.y, origin.y + bounds.height - r.height);
+                                s.editor.begin_editing(r);
+                                s.refresh();
+                            }
+                            InvalidateRect(hwnd, std::ptr::null(), 0);
+                        }
+                    }
                     let key = if wparam == VK_ESCAPE as usize {
                         Some(ToolbarKey::Escape)
                     } else if wparam == VK_RETURN as usize {
@@ -909,6 +1354,62 @@ mod overlay {
         }
     }
 
+    /// Only composite the exterior strips. No pixels in the captured frame change.
+    unsafe fn shadow(dc: windows_sys::Win32::Graphics::Gdi::HDC, r: Rect) {
+        use windows_sys::Win32::Graphics::Gdi::*;
+        if r.width <= 0 || r.height <= 0 {
+            return;
+        }
+        let src = CreateCompatibleDC(dc);
+        if src.is_null() {
+            return;
+        }
+        let tile = CreateCompatibleBitmap(dc, 1, 1);
+        if tile.is_null() {
+            DeleteDC(src);
+            return;
+        }
+        let old = SelectObject(src, tile);
+        let brush = CreateSolidBrush(super::prefs().active);
+        FillRect(src, &win_rect(Rect::new(0, 0, 1, 1)), brush);
+        DeleteObject(brush);
+        for d in 1..=14 {
+            let a = ((15 - d) * (15 - d) * 100 / 196) as u8;
+            let edge = |x, y, w, h, alpha| {
+                AlphaBlend(
+                    dc,
+                    x,
+                    y,
+                    w,
+                    h,
+                    src,
+                    0,
+                    0,
+                    1,
+                    1,
+                    BLENDFUNCTION {
+                        BlendOp: 0,
+                        BlendFlags: 0,
+                        SourceConstantAlpha: alpha,
+                        AlphaFormat: 0,
+                    },
+                );
+            };
+            edge(r.x - d, r.y - d, r.width + 2 * d, 1, a / 2);
+            edge(r.x - d, r.bottom() + d - 1, r.width + 2 * d, 1, a);
+            edge(r.x - d, r.y - d + 1, 1, r.height + 2 * d - 2, a * 2 / 3);
+            edge(
+                r.right() + d - 1,
+                r.y - d + 1,
+                1,
+                r.height + 2 * d - 2,
+                a * 2 / 3,
+            );
+        }
+        SelectObject(src, old);
+        DeleteObject(tile);
+        DeleteDC(src);
+    }
     /// Draw the completion toolbar, error strip and tooltip from the
     /// pure-logic layout. Every GDI object created here is deleted.
     unsafe fn paint_toolbar(
@@ -917,15 +1418,7 @@ mod overlay {
         hover: Option<ToolbarAction>,
         error: Option<&str>,
         tooltip: Option<&str>,
-        alpha: f32,
-        y_offset: i32,
-        hover_blend: f32,
     ) {
-        // Entrance fade-rise: shift the whole bar and blend its colors
-        // toward the frozen frame's darkness (GDI has no per-fill
-        // alpha); hover highlight cross-fades via color lerp.
-        let shift = |r: Rect| Rect::new(r.x, r.y + y_offset, r.width, r.height);
-        let fade = |c: u32| crate::motion::lerp_color(0x00101010, c, alpha);
         // CJK-capable UI font for button captions.
         let face = wide("Microsoft YaHei UI");
         let font = CreateFontW(
@@ -952,18 +1445,17 @@ mod overlay {
         SetBkMode(hdc, TRANSPARENT as i32);
 
         // Bar background (dark, rounded).
-        let bar_brush = CreateSolidBrush(fade(0x002B1B18)); // #181B2B-ish dark
+        let bar_brush = CreateSolidBrush(super::colors().bar); // #181B2B-ish dark
         let bar_pen = CreatePen(PS_SOLID, 1, 0x004A4038);
         if !bar_brush.is_null() && !bar_pen.is_null() {
             let old_brush = SelectObject(hdc, bar_brush);
             let old_pen = SelectObject(hdc, bar_pen);
-            let bar = shift(layout.bar);
             RoundRect(
                 hdc,
-                bar.x,
-                bar.y,
-                bar.right(),
-                bar.bottom(),
+                layout.bar.x,
+                layout.bar.y,
+                layout.bar.right(),
+                layout.bar.bottom(),
                 10,
                 10,
             );
@@ -983,21 +1475,21 @@ mod overlay {
             let bg = if !button.enabled {
                 0x00332E2A
             } else if hovered {
-                crate::motion::lerp_color(0x00453B33, 0x00F6823B, hover_blend)
+                super::colors().accent
             } else {
-                0x00453B33
+                super::colors().button
             };
-            fill(hdc, shift(button.rect), fade(bg));
+            fill(hdc, button.rect, bg);
             SetTextColor(
                 hdc,
                 if button.enabled {
-                    0x00FFFFFF
+                    super::colors().text
                 } else {
                     0x008A8A8A // grayed caption (incl. reserved 标注)
                 },
             );
             let label = wide(button.label());
-            let mut rc = win_rect(shift(button.rect));
+            let mut rc = win_rect(button.rect);
             DrawTextW(
                 hdc,
                 label.as_ptr(),
@@ -1009,12 +1501,12 @@ mod overlay {
 
         // Error strip under the toolbar: red text, editing continues.
         if let Some(error) = error {
-            fill(hdc, shift(layout.error_bar), fade(0x0014143C)); // dark red-brown bg
+            fill(hdc, layout.error_bar, 0x0014143C); // dark red-brown bg
             SetTextColor(hdc, 0x005050FF); // bright red text (BGR)
             let text = wide(error);
             let mut rc = win_rect(Rect::new(
                 layout.error_bar.x + 8,
-                layout.error_bar.y + y_offset,
+                layout.error_bar.y,
                 (layout.error_bar.width - 16).max(0),
                 layout.error_bar.height,
             ));
@@ -1029,12 +1521,12 @@ mod overlay {
 
         // Hover tooltip (disabled 标注 explanation).
         if let Some(tooltip) = tooltip {
-            fill(hdc, shift(layout.tooltip_bar), fade(0x002B1B18));
+            fill(hdc, layout.tooltip_bar, super::colors().bar);
             SetTextColor(hdc, 0x00D8D8D8);
             let text = wide(tooltip);
             let mut rc = win_rect(Rect::new(
                 layout.tooltip_bar.x + 8,
-                layout.tooltip_bar.y + y_offset,
+                layout.tooltip_bar.y,
                 (layout.tooltip_bar.width - 16).max(0),
                 layout.tooltip_bar.height,
             ));
@@ -1053,9 +1545,188 @@ mod overlay {
         }
     }
 
+    use windows_sys::Win32::Graphics::Gdi::{
+        BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, FrameRect, GetMonitorInfoW,
+        MonitorFromPoint, SetViewportOrgEx, HDC, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    };
+    thread_local! {
+        static RGB_MODE:std::cell::Cell<bool>=const {std::cell::Cell::new(false)};
+        static LAST:std::cell::Cell<Option<Point>>=const {std::cell::Cell::new(None)};
+    }
+    unsafe fn monitor(p: Point) -> Rect {
+        let mut m: MONITORINFO = std::mem::zeroed();
+        m.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(
+            MonitorFromPoint(POINT { x: p.x, y: p.y }, MONITOR_DEFAULTTONEAREST),
+            &mut m,
+        ) == 0
+        {
+            return super::virtual_screen_rect();
+        }
+        let r = m.rcMonitor;
+        Rect::new(r.left, r.top, r.right - r.left, r.bottom - r.top)
+    }
+    fn color(s: &super::OverlayState, p: Point) -> String {
+        let pt = to_local(p, s.captured.origin);
+        let [b, g, r, _] = s
+            .captured
+            .frame
+            .pixel(pt.x as u32, pt.y as u32)
+            .unwrap_or_default();
+        if RGB_MODE.get() {
+            format!("rgb({r}, {g}, {b})")
+        } else {
+            format!("#{r:02X}{g:02X}{b:02X}")
+        }
+    }
+    unsafe fn plate(dc: HDC, r: Rect, text: &str) {
+        let v = super::prefs();
+        let brush = CreateSolidBrush(0x0029211e);
+        let pen = CreatePen(PS_SOLID, 1, 0x005b514a);
+        let b = SelectObject(dc, brush);
+        let a = SelectObject(dc, pen);
+        RoundRect(dc, r.x, r.y, r.right(), r.bottom(), 14, 14);
+        SelectObject(dc, a);
+        SelectObject(dc, b);
+        DeleteObject(pen);
+        DeleteObject(brush);
+        let font = CreateFontW(
+            -v.size,
+            0,
+            0,
+            0,
+            500,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            5,
+            0,
+            wide(&v.font).as_ptr(),
+        );
+        let old = SelectObject(dc, font);
+        SetBkMode(dc, TRANSPARENT as i32);
+        SetTextColor(dc, 0x00ebe6e3);
+        let t = wide(text);
+        DrawTextW(
+            dc,
+            t.as_ptr(),
+            (t.len() - 1) as i32,
+            &mut win_rect(r),
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+        SelectObject(dc, old);
+        DeleteObject(font);
+    }
+    unsafe fn hud(dc: HDC, s: &super::OverlayState) {
+        let v = super::prefs();
+        let p = if s.editor.is_editing() {
+            s.editor
+                .selection()
+                .map(|r| Point {
+                    x: r.x,
+                    y: r.bottom() - 1,
+                })
+                .unwrap_or_else(cursor_screen)
+        } else {
+            LAST.get().unwrap_or_else(cursor_screen)
+        };
+        let area = s.to_local(monitor(p));
+        let q = to_local(p, s.captured.origin);
+        let h = v.size + 16;
+        if v.hints {
+            let msg = if s.editor.is_editing() {
+                "P 贴图    C 复制    S 保存    ↑↓←→ 微调    Esc 取消"
+            } else if s.region_only {
+                "拖动框选    松开确认    Esc 取消"
+            } else if v.mag {
+                "Tab 窗口    Shift+Tab 控件    Shift 色值格式    C 复制颜色    Esc 取消"
+            } else {
+                "Tab 窗口    Shift+Tab 控件    Esc 取消"
+            };
+            let mut tag = Rect::new(
+                area.x + 18,
+                area.bottom() - h - 20,
+                (v.size * 34).min(area.width - 36),
+                h,
+            );
+            if s.layout().is_some_and(|l| l.bar.intersect(tag).is_some()) {
+                tag.y -= 72;
+            }
+            plate(dc, tag, msg);
+        }
+        if !v.mag || s.editor.is_editing() {
+            return;
+        }
+        let w = 221.max(v.size * 10);
+        let height = 153 + h * 2;
+        let x = if q.x + 24 + w < area.right() {
+            q.x + 24
+        } else {
+            (q.x - 24 - w).max(area.x)
+        };
+        let y = if q.y + 24 + height < area.bottom() {
+            q.y + 24
+        } else {
+            (q.y - 24 - height).max(area.y)
+        };
+        fill(dc, Rect::new(x, y, w, height), 0x0029211e);
+        let ox = x + (w - 221) / 2;
+        let f = &s.captured.frame;
+        for j in 0..9 {
+            for i in 0..13 {
+                let [b, g, r, _] = f
+                    .pixel((q.x + i - 6) as u32, (q.y + j - 4) as u32)
+                    .unwrap_or_default();
+                fill(
+                    dc,
+                    Rect::new(ox + i * 17, y + j * 17, 16, 16),
+                    u32::from_le_bytes([r, g, b, 0]),
+                );
+            }
+        }
+        for (d, c) in [(0, 0), (1, 0xffffff)] {
+            let brush = CreateSolidBrush(c);
+            FrameRect(
+                dc,
+                &win_rect(Rect::new(ox + 102 - d, y + 68 - d, 17 + d * 2, 17 + d * 2)),
+                brush,
+            );
+            DeleteObject(brush);
+        }
+        plate(
+            dc,
+            Rect::new(x, y + 153, w, h),
+            &format!("{} , {} px", p.x, p.y),
+        );
+        plate(dc, Rect::new(x, y + 153 + h, w, h), &color(s, p));
+    }
     unsafe fn paint(hwnd: HWND) {
         let mut ps: PAINTSTRUCT = std::mem::zeroed();
-        let hdc = BeginPaint(hwnd, &mut ps);
+        let target = BeginPaint(hwnd, &mut ps);
+        let r = ps.rcPaint;
+        let w = r.right - r.left;
+        let h = r.bottom - r.top;
+        if w <= 0 || h <= 0 {
+            EndPaint(hwnd, &ps);
+            return;
+        }
+        let mem = CreateCompatibleDC(target);
+        let bitmap = CreateCompatibleBitmap(target, w, h);
+        let buffered = !mem.is_null() && !bitmap.is_null();
+        let old = if buffered {
+            SelectObject(mem, bitmap)
+        } else {
+            std::ptr::null_mut()
+        };
+        let hdc = if buffered {
+            SetViewportOrgEx(mem, -r.left, -r.top, std::ptr::null_mut());
+            mem
+        } else {
+            target
+        };
         if let Ok(guard) = OVERLAY.lock() {
             if let Some(s) = guard.as_ref() {
                 let f = &s.captured.frame;
@@ -1093,8 +1764,67 @@ mod overlay {
                 };
                 if let Some(rect) = rect {
                     let local = s.to_local(rect);
+                    if let Some(img) = &s.preview {
+                        info.bmiHeader.biWidth = local.width;
+                        info.bmiHeader.biHeight = -local.height;
+                        StretchDIBits(
+                            hdc,
+                            local.x,
+                            local.y,
+                            local.width,
+                            local.height,
+                            0,
+                            0,
+                            local.width,
+                            local.height,
+                            img.pixels.as_ptr().cast(),
+                            &info,
+                            DIB_RGB_COLORS,
+                            SRCCOPY,
+                        );
+                    }
+                    if let Some(first) = s.stroke.first() {
+                        let guide = CreatePen(PS_SOLID, 2, 0x003030EF);
+                        let old = SelectObject(hdc, guide);
+                        MoveToEx(
+                            hdc,
+                            local.x + first.x,
+                            local.y + first.y,
+                            std::ptr::null_mut(),
+                        );
+                        for point in &s.stroke[1..] {
+                            LineTo(hdc, local.x + point.x, local.y + point.y);
+                        }
+                        SelectObject(hdc, old);
+                        DeleteObject(guide);
+                    }
+                    if let Some((pos, units)) = &s.draft {
+                        let mut txt = units.clone();
+                        txt.push(124);
+                        let mut area = win_rect(Rect::new(
+                            local.x + pos.x,
+                            local.y + pos.y,
+                            local.width - pos.x,
+                            (local.height - pos.y).min(26),
+                        ));
+                        SetTextColor(hdc, 0x002222e8);
+                        SetBkMode(hdc, TRANSPARENT as i32);
+                        DrawTextW(
+                            hdc,
+                            txt.as_mut_ptr(),
+                            txt.len() as i32,
+                            &mut area,
+                            DT_LEFT
+                                | DT_VCENTER
+                                | DT_SINGLELINE
+                                | windows_sys::Win32::Graphics::Gdi::DT_NOPREFIX,
+                        );
+                    }
+                    if super::prefs().shadows {
+                        shadow(hdc, local);
+                    }
                     // Selection border (accent blue) + size label.
-                    let pen = CreatePen(PS_SOLID, 2, 0x00F6823B); // BGR for #3B82F6
+                    let pen = CreatePen(PS_SOLID, super::colors().width, super::colors().border); // BGR for #3B82F6
                     if !pen.is_null() {
                         let old_pen = SelectObject(hdc, pen);
                         MoveToEx(hdc, local.x, local.y, std::ptr::null_mut());
@@ -1105,35 +1835,41 @@ mod overlay {
                         SelectObject(hdc, old_pen);
                         DeleteObject(pen);
                     }
-                    let label = wide(&rect.size_label());
-                    SetBkMode(hdc, TRANSPARENT as i32);
-                    SetTextColor(hdc, 0x00FFFFFF);
-                    let bg = Rect::new(local.x, (local.y - 22).max(0), 140, 20);
-                    fill(hdc, bg, 0x002B1B18);
-                    TextOutW(
+                    let label = format!(
+                        "{},{}    {}  {}",
+                        rect.x,
+                        rect.y,
+                        rect.size_label(),
+                        ["", "Pen", "Box", "Arrow", "Mosaic", "Fill", "Text"][s.tool as usize]
+                    );
+                    let size = super::prefs().size;
+                    plate(
                         hdc,
-                        local.x + 6,
-                        (local.y - 20).max(2),
-                        label.as_ptr(),
-                        (label.len() - 1) as i32,
+                        Rect::new(local.x, (local.y - size - 24).max(0), size * 16, size + 16),
+                        &label,
                     );
                 }
-                if let Some(layout) = s.editor.layout(s.local_bounds()) {
-                    let now = super::now_ms();
-                    let (alpha, y_off) =
-                        crate::motion::toolbar_entrance(&s.toolbar_anim, now);
+                hud(hdc, s);
+                if let Some(layout) = s.layout() {
                     paint_toolbar(
                         hdc,
                         &layout,
                         s.editor.hover(),
                         s.editor.error(),
                         s.editor.active_tooltip(),
-                        alpha,
-                        y_off.round() as i32,
-                        crate::motion::hover_blend(&s.hover_anim, now, s.hover_entering),
                     );
                 }
             }
+        }
+        if buffered {
+            BitBlt(target, r.left, r.top, w, h, mem, r.left, r.top, SRCCOPY);
+            SelectObject(mem, old);
+        }
+        if !bitmap.is_null() {
+            DeleteObject(bitmap);
+        }
+        if !mem.is_null() {
+            DeleteDC(mem);
         }
         EndPaint(hwnd, &ps);
     }
@@ -1141,6 +1877,7 @@ mod overlay {
     pub fn run(bounds: Rect) -> Result<OverlayOutcome, String> {
         unsafe {
             let hinstance = GetModuleHandleW(std::ptr::null());
+            LAST.set(Some(cursor_screen()));
             let class_name = wide("FusionDeskOverlay");
             let wc = WNDCLASSW {
                 style: 0,
@@ -1156,7 +1893,7 @@ mod overlay {
             };
             RegisterClassW(&wc);
             let hwnd = CreateWindowExW(
-                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
                 class_name.as_ptr(),
                 class_name.as_ptr(),
                 WS_POPUP,
@@ -1172,9 +1909,6 @@ mod overlay {
             if hwnd.is_null() {
                 return Err("overlay CreateWindowExW failed".into());
             }
-            // A WS_EX_LAYERED window stays invisible until its layered
-            // attributes are set; alpha 255 = fully opaque frozen frame.
-            SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
             ShowWindow(hwnd, SW_SHOW);
             // Keyboard shortcuts (P/C/S/Esc/Enter) need focus; the
             // overlay is topmost but that alone does not grant it.
@@ -1204,7 +1938,7 @@ mod overlay {
             .unwrap_or(OverlayOutcome::Cancelled))
     }
 }
-mod pin_window {
+pub(crate) mod pin_window {
     use super::{copy_to_clipboard, wide, FPoint, PinAction, PinState, PinWindowState, PINS};
     use crate::image::FrameBuffer;
     use windows_sys::Win32::Foundation::{GetLastError, HWND, LPARAM, LRESULT, POINT, WPARAM};
@@ -1218,15 +1952,340 @@ mod pin_window {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
-        GetMessageW, KillTimer, MoveWindow, PostQuitMessage, RegisterClassW, SetForegroundWindow,
-        SetLayeredWindowAttributes, SetTimer, ShowWindow, TranslateMessage, LWA_ALPHA, MSG,
-        SW_SHOW, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-        WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
-        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        GetMessageW, MoveWindow, PostQuitMessage, RegisterClassW, SetForegroundWindow,
+        SetLayeredWindowAttributes, ShowWindow, TranslateMessage, LWA_ALPHA, MSG, SW_SHOW,
+        WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+        WM_PAINT, WM_RBUTTONDOWN, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        WS_POPUP,
     };
 
-    const ANIM_TIMER: usize = 1;
-
+    // Keep all pin coordinates relative to the actual bitmap, including OCR and zoom.
+    const EDGE: i32 = 2;
+    fn outer(p: FPoint, w: u32, h: u32) -> (i32, i32, i32, i32) {
+        (
+            p.x as i32 - EDGE,
+            p.y as i32 - EDGE,
+            w as i32 + EDGE * 2,
+            h as i32 + EDGE * 2,
+        )
+    }
+    unsafe fn place(hwnd: HWND, p: FPoint, w: u32, h: u32) {
+        let (x, y, w, h) = outer(p, w, h);
+        MoveWindow(hwnd, x, y, w, h, 1);
+        InvalidateRect(hwnd, std::ptr::null(), 0);
+    }
+    thread_local! {static RINGS:std::cell::Cell<[isize;4]>=const {std::cell::Cell::new([0;4])};}
+    unsafe extern "system" fn shade(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+        use windows_sys::Win32::{Graphics::Gdi::*, UI::WindowsAndMessaging::*};
+        if msg == WM_PAINT {
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let dc = BeginPaint(hwnd, &mut ps);
+            let brush = CreateSolidBrush(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as u32);
+            FillRect(dc, &ps.rcPaint, brush);
+            DeleteObject(brush);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        DefWindowProcW(hwnd, msg, w, l)
+    }
+    unsafe fn halo(hwnd: HWND, resize: bool) {
+        use windows_sys::Win32::{Graphics::Gdi::*, UI::WindowsAndMessaging::*};
+        let mut r = std::mem::zeroed();
+        if GetWindowRect(hwnd, &mut r) == 0 {
+            return;
+        }
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        let v = super::prefs();
+        let d = (2 * v.radius).clamp(0, w.min(h).max(0));
+        if resize && d > 0 {
+            let mask = CreateRoundRectRgn(0, 0, w + 1, h + 1, d, d);
+            if SetWindowRgn(hwnd, mask, 1) == 0 {
+                DeleteObject(mask);
+            }
+        }
+        if !v.shadows {
+            return;
+        }
+        let color = if GetForegroundWindow() == hwnd {
+            v.active
+        } else {
+            v.idle
+        };
+        for (i, id) in RINGS.get().into_iter().enumerate() {
+            if id == 0 {
+                continue;
+            }
+            let win = id as HWND;
+            let a = [2, 5, 9, 15][i];
+            let b = [0, 2, 5, 9][i];
+            if resize {
+                let region =
+                    CreateRoundRectRgn(0, 0, w + 2 * a + 1, h + 2 * a + 1, d + 2 * a, d + 2 * a);
+                let hole = CreateRoundRectRgn(
+                    a - b,
+                    a - b,
+                    w + a + b + 1,
+                    h + a + b + 1,
+                    d + 2 * b,
+                    d + 2 * b,
+                );
+                CombineRgn(region, region, hole, RGN_DIFF);
+                DeleteObject(hole);
+                if SetWindowRgn(win, region, 0) == 0 {
+                    DeleteObject(region);
+                }
+            }
+            if SetWindowLongPtrW(win, GWLP_USERDATA, color as isize) != color as isize || resize {
+                InvalidateRect(win, std::ptr::null(), 0);
+            }
+            SetWindowPos(
+                win,
+                std::ptr::null_mut(),
+                r.left - a,
+                r.top - a,
+                w + a * 2,
+                h + a * 2,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+    }
+    // Keep the clipboard and GDI work outside the pin list lock.
+    unsafe fn pin_command(hwnd: HWND, cmd: i32) {
+        let handle = hwnd as isize;
+        let mut pins = PINS.lock().unwrap();
+        let Some((_, s)) = pins.iter_mut().find(|(h, _)| *h == handle) else {
+            return;
+        };
+        if cmd == 6 {
+            let selected = s.words.as_ref().map(|w| w.selected()).unwrap_or_default();
+            drop(pins);
+            if !selected.is_empty() {
+                if let Err(e) = crate::desktop::copy_text(&selected) {
+                    pin_error(hwnd, &e)
+                }
+            }
+            return;
+        }
+        if s.pending {
+            return;
+        }
+        if cmd == 5 {
+            if let Some(orig) = s.original.take() {
+                s.image = orig;
+                s.words = None
+            }
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+            return;
+        }
+        if cmd == 1 && s.words.take().is_some() {
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+            return;
+        }
+        if !(1..=4).contains(&cmd) {
+            return;
+        }
+        let current = s.image.clone();
+        let source = if cmd == 1 {
+            current.clone()
+        } else {
+            s.original.clone().unwrap_or_else(|| current.clone())
+        };
+        s.pending = true;
+        drop(pins);
+        InvalidateRect(hwnd, std::ptr::null(), 0);
+        std::thread::spawn(move || {
+            let result = if cmd == 1 {
+                super::PIN_READER
+                    .get()
+                    .ok_or_else(|| "请在设置中启用贴图 OCR".to_string())
+                    .and_then(|f| f(&source))
+                    .map(|w| (Some(w), None))
+            } else {
+                let dest = match cmd {
+                    3 => "en",
+                    4 => "zh-CN",
+                    _ => "pair",
+                };
+                super::PIN_TRANSLATE
+                    .get()
+                    .ok_or_else(|| "请在设置中启用截图翻译".to_string())
+                    .and_then(|f| f(&source, dest))
+                    .map(|f| (None, Some(f)))
+            };
+            let mut pins = PINS.lock().unwrap();
+            let Some((_, s)) = pins
+                .iter_mut()
+                .find(|(h, s)| *h == handle && std::sync::Arc::ptr_eq(&s.image, &current))
+            else {
+                return;
+            };
+            s.pending = false;
+            let err = match result {
+                Ok((words, frame)) => {
+                    s.words = words;
+                    if let Some(f) = frame {
+                        s.original = Some(source);
+                        s.image = std::sync::Arc::new(f);
+                    }
+                    None
+                }
+                Err(e) => Some(e),
+            };
+            drop(pins);
+            InvalidateRect(handle as HWND, std::ptr::null(), 0);
+            if let Some(e) = err {
+                pin_error(handle as HWND, &e)
+            }
+        });
+    }
+    unsafe fn pin_error(hwnd: HWND, text: &str) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        if IsWindow(hwnd) != 0 {
+            MessageBoxW(
+                hwnd,
+                wide(text).as_ptr(),
+                wide("FusionDesk").as_ptr(),
+                MB_OK | MB_ICONINFORMATION,
+            );
+        }
+    }
+    unsafe fn pin_menu(hwnd: HWND) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        let (reading, selected, busy, translated) = {
+            let pins = PINS.lock().unwrap();
+            let Some((_, s)) = pins.iter().find(|(h, _)| *h == hwnd as isize) else {
+                return;
+            };
+            (
+                s.words.is_some(),
+                s.words.as_ref().is_some_and(|w| !w.selected().is_empty()),
+                s.pending,
+                s.original.is_some(),
+            )
+        };
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return;
+        }
+        for (id, label, enabled) in [
+            (
+                1,
+                if reading {
+                    "退出文字选择    T"
+                } else {
+                    "选择文字 (OCR)    T"
+                },
+                !busy,
+            ),
+            (6, "复制选中文字    Ctrl+C", selected),
+            (2, "整图在线翻译 · 中英互译", !busy),
+            (3, "翻译为英文    English", !busy),
+            (4, "翻译为简体中文", !busy),
+            (5, "还原原图", translated && !busy),
+            (7, "关闭贴图    Esc", true),
+        ] {
+            if id == 2 || id == 7 {
+                AppendMenuW(menu, MF_SEPARATOR, 0, std::ptr::null());
+            }
+            AppendMenuW(
+                menu,
+                if enabled { MF_STRING } else { MF_GRAYED },
+                id,
+                wide(label).as_ptr(),
+            );
+        }
+        let p = cursor();
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_NONOTIFY,
+            p.x as i32,
+            p.y as i32,
+            0,
+            hwnd,
+            std::ptr::null(),
+        );
+        DestroyMenu(menu);
+        if cmd == 7 {
+            DestroyWindow(hwnd);
+        } else if cmd != 0 {
+            pin_command(hwnd, cmd)
+        }
+    }
+    unsafe fn init_halo(hwnd: HWND) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        let v = super::prefs();
+        if v.shadows {
+            let name = wide("FusionDeskShadow");
+            let inst = GetModuleHandleW(std::ptr::null());
+            RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(shade),
+                hInstance: inst,
+                lpszClassName: name.as_ptr(),
+                ..std::mem::zeroed()
+            });
+            let mut rings = [0; 4];
+            for (i, alpha) in [96, 60, 31, 12].into_iter().enumerate() {
+                let win = CreateWindowExW(
+                    WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+                    name.as_ptr(),
+                    name.as_ptr(),
+                    WS_POPUP,
+                    0,
+                    0,
+                    0,
+                    0,
+                    hwnd,
+                    std::ptr::null_mut(),
+                    inst,
+                    std::ptr::null(),
+                );
+                if !win.is_null() {
+                    SetLayeredWindowAttributes(win, 0, alpha, LWA_ALPHA);
+                    rings[i] = win as isize;
+                }
+            }
+            RINGS.set(rings);
+        }
+        halo(hwnd, true);
+    }
+    unsafe fn frame(dc: windows_sys::Win32::Graphics::Gdi::HDC, w: i32, h: i32) {
+        use windows_sys::Win32::Graphics::Gdi::*;
+        for (inset, color) in [(0, 0x00291b12), (1, super::colors().border)] {
+            let brush = CreateSolidBrush(color);
+            if !brush.is_null() {
+                let rect = windows_sys::Win32::Foundation::RECT {
+                    left: inset,
+                    top: inset,
+                    right: w + EDGE * 2 - inset,
+                    bottom: h + EDGE * 2 - inset,
+                };
+                FrameRect(dc, &rect, brush);
+                DeleteObject(brush);
+            }
+        }
+    }
+    #[test]
+    fn pin_frame_preserves_origin_and_content() {
+        assert_eq!(
+            outer(FPoint { x: -250., y: 60. }, 110, 50),
+            (-252, 58, 114, 54)
+        );
+    }
+    #[test]
+    #[ignore = "opens a generated Windows pin for UI checks"]
+    fn preview_generated_pin() {
+        super::init_dpi_awareness();
+        let mut f = FrameBuffer::new(356, 176);
+        f.fill([244, 241, 236, 255]);
+        super::draw_text_system_font(
+            &mut f,
+            crate::Rect::new(22, 42, 314, 86),
+            "FusionDesk 12345",
+            crate::Color::BLACK,
+        )
+        .unwrap();
+        open(f, FPoint { x: 140., y: 140. }).unwrap();
+    }
     fn now_ms() -> u64 {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1246,15 +2305,28 @@ mod pin_window {
     extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         unsafe {
             match msg {
+                0x0003 | 0x0005 | 0x0006 | 0x0007 | 0x0008 => {
+                    let rc = DefWindowProcW(hwnd, msg, wparam, lparam);
+                    if RINGS.get()[0] != 0 || msg == 5 {
+                        halo(hwnd, msg == 5);
+                    }
+                    rc
+                }
                 WM_LBUTTONDOWN => {
                     let c = cursor();
                     let mut close = false;
                     if let Ok(mut pins) = PINS.lock() {
                         if let Some((_, s)) = pins.iter_mut().find(|(h, _)| *h == hwnd as isize) {
-                            if s.pin.register_click(now_ms(), c) == PinAction::Close {
+                            if let Some(words) = s.words.as_mut().filter(|_| GetKeyState(0x12) >= 0)
+                            {
+                                words.down(
+                                    ((c.x - s.pin.pos.x) / s.pin.scale) as i32,
+                                    ((c.y - s.pin.pos.y) / s.pin.scale) as i32,
+                                );
+                                InvalidateRect(hwnd, std::ptr::null(), 0);
+                            } else if s.pin.register_click(now_ms(), c) == PinAction::Close {
                                 close = true;
                             } else {
-                                s.entrance = crate::motion::Anim::done();
                                 s.pin.begin_drag(c);
                             }
                         }
@@ -1269,15 +2341,109 @@ mod pin_window {
                     }
                     0
                 }
-                // Right-click closes the pin (same as double-click/Esc).
-                WM_RBUTTONDOWN => {
-                    DestroyWindow(hwnd);
+                WM_RBUTTONDOWN => 0,
+                windows_sys::Win32::UI::WindowsAndMessaging::WM_RBUTTONUP => {
+                    pin_menu(hwnd);
                     0
                 }
                 WM_KEYDOWN => {
-                    if wparam == VK_ESCAPE as usize {
+                    if wparam == 83 && GetKeyState(VK_CONTROL as i32) < 0 {
+                        if lparam & (1 << 30) != 0 {
+                            return 0;
+                        }
+                        let img = PINS
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .find(|(h, _)| *h == hwnd as isize)
+                            .map(|(_, s)| s.image.clone());
+                        if let Some(img) = img {
+                            let msg = match super::save_to_pictures(&img) {
+                                Ok(path) => path.display().to_string(),
+                                Err(e) => e,
+                            };
+                            windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(
+                                hwnd,
+                                wide(&msg).as_ptr(),
+                                wide("FusionDesk").as_ptr(),
+                                0,
+                            );
+                        }
+                        return 0;
+                    }
+                    if matches!(wparam, 37..=40 | 48 | 187 | 189 | 107 | 109) {
+                        let mut geom = None;
+                        if let Some((_, s)) = PINS
+                            .lock()
+                            .unwrap()
+                            .iter_mut()
+                            .find(|(h, _)| *h == hwnd as isize)
+                        {
+                            let step = if GetKeyState(16) < 0 { 10.0 } else { 1.0 };
+                            match wparam {
+                                48 => {
+                                    s.pin.set_scale(1.0);
+                                    s.pin.set_opacity(1.0);
+                                }
+                                187 | 107 | 189 | 109 => {
+                                    let (w, h) = s.pin.display_size_f();
+                                    let center = FPoint {
+                                        x: s.pin.pos.x + w * 0.5,
+                                        y: s.pin.pos.y + h * 0.5,
+                                    };
+                                    s.pin.on_wheel(
+                                        center,
+                                        if matches!(wparam, 187 | 107) {
+                                            1.0
+                                        } else {
+                                            -1.0
+                                        },
+                                    );
+                                }
+                                _ => s.pin.move_by(
+                                    ((wparam == 39) as i32 - (wparam == 37) as i32) as f32 * step,
+                                    ((wparam == 40) as i32 - (wparam == 38) as i32) as f32 * step,
+                                ),
+                            }
+                            geom = Some((s.pin.pos, s.pin.display_size()));
+                        }
+                        if let Some((p, (w, h))) = geom {
+                            if wparam == 48 {
+                                SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+                            }
+                            place(hwnd, p, w, h);
+                        }
+                        return 0;
+                    }
+                    if wparam == 84 && lparam & (1 << 30) == 0 {
+                        pin_command(hwnd, 1);
+                    } else if wparam == 65 && GetKeyState(VK_CONTROL as i32) < 0 {
+                        if let Some((_, s)) = PINS
+                            .lock()
+                            .unwrap()
+                            .iter_mut()
+                            .find(|(h, _)| *h == hwnd as isize)
+                        {
+                            if let Some(words) = s.words.as_mut() {
+                                words.all();
+                                InvalidateRect(hwnd, std::ptr::null(), 0);
+                            }
+                        }
+                    } else if wparam == VK_ESCAPE as usize {
                         DestroyWindow(hwnd);
                     } else if wparam == VK_C as usize && GetKeyState(VK_CONTROL as i32) < 0 {
+                        let text = PINS
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .find(|(h, _)| *h == hwnd as isize)
+                            .and_then(|(_, s)| s.words.as_ref().map(|w| w.selected()));
+                        if let Some(text) = text.filter(|s| !s.is_empty()) {
+                            if let Err(e) = crate::desktop::copy_text(&text) {
+                                eprintln!("{e}");
+                            }
+                            return 0;
+                        }
                         // Ctrl+C: copy the pinned image. Clone under
                         // the lock, clipboard work outside it.
                         let image = PINS.lock().ok().and_then(|pins| {
@@ -1301,12 +2467,20 @@ mod pin_window {
                         if let Ok(mut pins) = PINS.lock() {
                             if let Some((_, s)) = pins.iter_mut().find(|(h, _)| *h == hwnd as isize)
                             {
-                                s.pin.drag_to(c);
-                                pos = Some((s.pin.pos, s.pin.display_size()));
+                                if s.pin.is_dragging() {
+                                    s.pin.drag_to(c);
+                                    pos = Some((s.pin.pos, s.pin.display_size()));
+                                } else if let Some(words) = s.words.as_mut() {
+                                    words.drag(
+                                        ((c.x - s.pin.pos.x) / s.pin.scale) as i32,
+                                        ((c.y - s.pin.pos.y) / s.pin.scale) as i32,
+                                    );
+                                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                                }
                             }
                         }
                         if let Some((p, (w, h))) = pos {
-                            MoveWindow(hwnd, p.x as i32, p.y as i32, w as i32, h as i32, 1);
+                            place(hwnd, p, w, h);
                         }
                     }
                     0
@@ -1315,6 +2489,9 @@ mod pin_window {
                     ReleaseCapture();
                     if let Ok(mut pins) = PINS.lock() {
                         if let Some((_, s)) = pins.iter_mut().find(|(h, _)| *h == hwnd as isize) {
+                            if let Some(words) = s.words.as_mut() {
+                                words.up();
+                            }
                             s.pin.end_drag();
                         }
                     }
@@ -1331,7 +2508,6 @@ mod pin_window {
                     let mut alpha = None;
                     if let Ok(mut pins) = PINS.lock() {
                         if let Some((_, s)) = pins.iter_mut().find(|(h, _)| *h == hwnd as isize) {
-                            s.entrance = crate::motion::Anim::done();
                             if wparam & 0x0008 != 0 {
                                 // MK_CONTROL: opacity, 0.05 per notch.
                                 s.pin.adjust_opacity(0.05 * notches);
@@ -1343,44 +2519,11 @@ mod pin_window {
                         }
                     }
                     if let Some((p, (w, h))) = geom {
-                        MoveWindow(hwnd, p.x as i32, p.y as i32, w as i32, h as i32, 1);
+                        place(hwnd, p, w, h);
                         InvalidateRect(hwnd, std::ptr::null(), 0);
                     }
                     if let Some(a) = alpha {
                         SetLayeredWindowAttributes(hwnd, 0, a, LWA_ALPHA);
-                    }
-                    0
-                }
-                WM_TIMER => {
-                    // Entrance: fade + scale 0.96 -> 1 around center,
-                    // then restore resting geometry/opacity exactly.
-                    let now = super::now_ms();
-                    let mut geom = None;
-                    let mut alpha = 255u8;
-                    let mut running = false;
-                    if let Ok(pins) = PINS.lock() {
-                        if let Some((_, s)) = pins.iter().find(|(h, _)| *h == hwnd as isize) {
-                            running = s.entrance.is_running(now);
-                            let (a, scale) =
-                                crate::motion::pin_entrance(&s.entrance, now, s.motion);
-                            alpha = (a * s.pin.opacity * 255.0) as u8;
-                            let (rw, rh) = (s.rest_size.0 as f32, s.rest_size.1 as f32);
-                            let (w, h) = (rw * scale, rh * scale);
-                            geom = Some((
-                                (s.rest_pos.x + (rw - w) / 2.0) as i32,
-                                (s.rest_pos.y + (rh - h) / 2.0) as i32,
-                                w.max(1.0) as i32,
-                                h.max(1.0) as i32,
-                            ));
-                        }
-                    }
-                    if let Some((x, y, w, h)) = geom {
-                        MoveWindow(hwnd, x, y, w, h, 1);
-                    }
-                    SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
-                    InvalidateRect(hwnd, std::ptr::null(), 0);
-                    if !running {
-                        KillTimer(hwnd, ANIM_TIMER);
                     }
                     0
                 }
@@ -1401,10 +2544,16 @@ mod pin_window {
                                 biCompression: BI_RGB,
                                 ..std::mem::zeroed()
                             };
+                            if s.pin.scale < 1.0 {
+                                use windows_sys::Win32::Graphics::Gdi::*;
+                                SetStretchBltMode(hdc, HALFTONE);
+                                SetBrushOrgEx(hdc, 0, 0, std::ptr::null_mut());
+                            }
+                            frame(hdc, dw as i32, dh as i32);
                             StretchDIBits(
                                 hdc,
-                                0,
-                                0,
+                                EDGE,
+                                EDGE,
                                 dw as i32,
                                 dh as i32,
                                 0,
@@ -1416,6 +2565,34 @@ mod pin_window {
                                 DIB_RGB_COLORS,
                                 SRCCOPY,
                             );
+                            if s.pending {
+                                use windows_sys::Win32::Graphics::Gdi::*;
+                                let progress = wide("  正在处理…  ");
+                                SetBkMode(hdc, OPAQUE as i32);
+                                SetBkColor(hdc, 0x0033271b);
+                                SetTextColor(hdc, 0xffffff);
+                                TextOutW(hdc, 6, 6, progress.as_ptr(), (progress.len() - 1) as i32);
+                            }
+                            if let Some(words) = &s.words {
+                                use windows_sys::Win32::Graphics::Gdi::{
+                                    CreateSolidBrush, DeleteObject, FrameRect,
+                                };
+                                let brush = CreateSolidBrush(0x00ed8531);
+                                if !brush.is_null() {
+                                    let px =
+                                        |n: i32| EDGE + (n as f32 * s.pin.scale).round() as i32;
+                                    for r in words.boxes() {
+                                        let edge = windows_sys::Win32::Foundation::RECT {
+                                            left: px(r.x),
+                                            top: px(r.y),
+                                            right: px(r.right()),
+                                            bottom: px(r.bottom()),
+                                        };
+                                        FrameRect(hdc, &edge, brush);
+                                    }
+                                    DeleteObject(brush);
+                                }
+                            }
                         }
                     }
                     EndPaint(hwnd, &ps);
@@ -1460,10 +2637,10 @@ mod pin_window {
                 class_name.as_ptr(),
                 class_name.as_ptr(),
                 WS_POPUP,
-                pos.x as i32,
-                pos.y as i32,
-                w as i32,
-                h as i32,
+                pos.x as i32 - EDGE,
+                pos.y as i32 - EDGE,
+                w as i32 + EDGE * 2,
+                h as i32 + EDGE * 2,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
                 hinstance,
@@ -1472,25 +2649,21 @@ mod pin_window {
             if hwnd.is_null() {
                 return Err("pin CreateWindowExW failed".into());
             }
-            let motion = super::motion_mode();
-            let entrance =
-                crate::motion::Anim::new(super::now_ms(), crate::motion::STATE_MS, motion);
-            let (alpha0, _) = crate::motion::pin_entrance(&entrance, super::now_ms(), motion);
-            SetLayeredWindowAttributes(hwnd, 0, (alpha0 * 255.0) as u8, LWA_ALPHA);
+            SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
             PINS.lock().unwrap().push((
                 hwnd as isize,
                 PinWindowState {
-                    image,
+                    image: std::sync::Arc::new(image),
                     pin,
-                    motion,
-                    entrance,
-                    rest_pos: pos,
-                    rest_size: (w, h),
+                    original: None,
+                    words: None,
+                    pending: false,
                 },
             ));
             ShowWindow(hwnd, SW_SHOW);
-            if entrance.is_running(super::now_ms()) {
-                SetTimer(hwnd, ANIM_TIMER, 16, None);
+            init_halo(hwnd);
+            if super::TRANSLATE_AFTER_PIN.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                pin_command(hwnd, 2);
             }
             // Focus so Esc / Ctrl+C work without a first click.
             SetForegroundWindow(hwnd);
@@ -1514,61 +2687,9 @@ mod pin_window {
     }
 }
 
-/// Copy a frame to the clipboard as CF_DIB.
-///
-/// Ordering matters: the global block is allocated and filled
-/// *before* the clipboard is opened/emptied, so a failure along the
-/// way never destroys the user's previous clipboard contents. On
-/// success the system owns the block; on any failure it is freed.
+/// Publish both PNG and a compatibility DIB with one clipboard open.
 pub fn copy_to_clipboard(frame: &FrameBuffer) -> Result<(), String> {
-    use windows_sys::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
-    use windows_sys::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
-    };
-    use windows_sys::Win32::System::Memory::{
-        GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
-    };
-    const CF_DIB: u32 = 8;
-    if frame.is_empty() {
-        return Err("复制失败：选区为空".into());
-    }
-    let bmp = frame.to_bmp_bytes();
-    if bmp.len() < 14 {
-        return Err("复制失败：空图像".into());
-    }
-    let dib = &bmp[14..]; // strip BITMAPFILEHEADER
-    unsafe {
-        // 1. Allocate + fill first; clipboard untouched until ready.
-        let hmem: HGLOBAL = GlobalAlloc(GMEM_MOVEABLE, dib.len());
-        if hmem.is_null() {
-            return Err("复制失败：GlobalAlloc 失败".into());
-        }
-        let ptr = GlobalLock(hmem) as *mut u8;
-        if ptr.is_null() {
-            GlobalFree(hmem);
-            return Err("复制失败：GlobalLock 失败".into());
-        }
-        std::ptr::copy_nonoverlapping(dib.as_ptr(), ptr, dib.len());
-        GlobalUnlock(hmem);
-        // 2. Only now open and empty the clipboard.
-        if OpenClipboard(std::ptr::null_mut()) == 0 {
-            GlobalFree(hmem);
-            return Err("复制失败：OpenClipboard 失败（剪贴板被占用？）".into());
-        }
-        if EmptyClipboard() == 0 {
-            CloseClipboard();
-            GlobalFree(hmem);
-            return Err("复制失败：EmptyClipboard 失败".into());
-        }
-        // 3. Hand ownership to the system; free only on failure.
-        let ok = SetClipboardData(CF_DIB, hmem as HANDLE);
-        CloseClipboard();
-        if ok.is_null() {
-            GlobalFree(hmem);
-            return Err("复制失败：SetClipboardData 失败".into());
-        }
-    }
-    Ok(())
+    crate::desktop::copy_image(frame)
 }
 
 /// Draw text into a frame with a real system font (Microsoft YaHei UI,
@@ -1631,8 +2752,8 @@ pub fn draw_text_system_font(
         let wide_text = wide(text);
         let face = wide("Microsoft YaHei UI");
         // Largest size <= rect height whose extent fits rect width.
-        let mut chosen = 8i32;
-        let mut lo = 8i32;
+        let mut chosen = 1i32;
+        let mut lo = 1i32;
         let mut hi = rect.height.max(8);
         while lo <= hi {
             let mid = (lo + hi) / 2;
@@ -1665,7 +2786,7 @@ pub fn draw_text_system_font(
             );
             SelectObject(dc, old_font);
             DeleteObject(font);
-            if size.cx <= rect.width {
+            if size.cx <= rect.width && size.cy <= rect.height {
                 chosen = mid;
                 lo = mid + 1;
             } else {
@@ -1701,11 +2822,15 @@ pub fn draw_text_system_font(
                 wide_text.as_ptr(),
                 (wide_text.len() - 1) as i32,
                 &mut rc,
-                DT_LEFT | DT_SINGLELINE | DT_VCENTER,
+                DT_LEFT
+                    | DT_SINGLELINE
+                    | DT_VCENTER
+                    | windows_sys::Win32::Graphics::Gdi::DT_NOPREFIX,
             );
             SelectObject(dc, old_font);
             DeleteObject(font);
         }
+        windows_sys::Win32::Graphics::Gdi::GdiFlush();
         // Read back, preserving original alpha (GDI writes alpha=0).
         for y in 0..frame.height as usize {
             for x in 0..frame.width as usize {

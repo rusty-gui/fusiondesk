@@ -5,7 +5,7 @@
 //! [`ClipboardBackend`] trait so it is fully unit-testable; the Windows
 //! implementation is in `windows_selection.rs`.
 //!
-//! Safety rules (learned from Pot/Easydict behaviour, reimplemented):
+//! Safety rules (safety rules):
 //! - back up ALL clipboard formats before touching anything, restore after;
 //! - wait for hotkey modifiers to be released first, otherwise the
 //!   simulated Ctrl+C merges with the still-held Alt/Shift and misfires;
@@ -38,7 +38,7 @@ pub struct SelectionConfig {
 impl Default for SelectionConfig {
     fn default() -> Self {
         Self {
-            poll_budget: Duration::from_millis(250),
+            poll_budget: Duration::from_millis(1200),
             poll_interval: Duration::from_millis(15),
             modifier_budget: Duration::from_millis(500),
             blacklist: vec![
@@ -62,6 +62,7 @@ pub enum SelectionError {
     ModifiersHeld,
     /// Clipboard never changed (nothing selected, or app ignored Ctrl+C).
     NoSelection,
+    CopyDeclined,
     Backend(String),
 }
 
@@ -71,6 +72,7 @@ impl std::fmt::Display for SelectionError {
             SelectionError::Blacklisted(app) => write!(f, "selection skipped in {app} (blacklist)"),
             SelectionError::ModifiersHeld => write!(f, "hotkey modifiers still held"),
             SelectionError::NoSelection => write!(f, "no selection captured"),
+            SelectionError::CopyDeclined => write!(f, "Selection cancelled"),
             SelectionError::Backend(e) => write!(f, "clipboard backend: {e}"),
         }
     }
@@ -84,10 +86,31 @@ pub struct ClipboardSnapshot {
 }
 
 pub trait ClipboardBackend {
+    fn approve_unrestored_copy(&self) -> bool {
+        false
+    }
+    /// Prefer direct text ranges so complex clipboards stay untouched.
+    fn selected_text(&self) -> Result<Option<String>, String> {
+        Ok(None)
+    }
     fn sequence_number(&self) -> u32;
     fn snapshot(&self) -> Result<ClipboardSnapshot, String>;
-    fn restore(&self, snapshot: &ClipboardSnapshot) -> Result<(), String>;
+    fn restore(&self, snapshot: &ClipboardSnapshot, expected: u32) -> Result<(), String>;
     fn read_text(&self) -> Result<Option<String>, String>;
+    fn atomic_selection(
+        &self,
+        _snapshot: &ClipboardSnapshot,
+        _seq: u32,
+        _owner: usize,
+    ) -> Option<Result<Option<String>, String>> {
+        None
+    }
+    fn owner(&self) -> usize {
+        0
+    }
+    fn read_copy(&self, seq: u32, _owner: usize) -> Result<(Option<String>, u32), String> {
+        self.read_text().map(|t| (t, seq))
+    }
     fn send_copy(&self) -> Result<(), String>;
     fn modifiers_down(&self) -> bool;
     fn foreground_app(&self) -> String;
@@ -141,38 +164,87 @@ pub fn capture_selection<B: ClipboardBackend>(
         std::thread::sleep(Duration::from_millis(10));
     }
 
-    let snapshot = backend.snapshot().map_err(SelectionError::Backend)?;
+    if let Some(text) = backend.selected_text().map_err(SelectionError::Backend)? {
+        if backend.foreground_app().to_ascii_lowercase() != app {
+            return Err(SelectionError::Backend(
+                "Application changed during selection".into(),
+            ));
+        }
+        return Ok(text);
+    }
+    let before_snapshot = backend.sequence_number();
+    let snapshot = match backend.snapshot() {
+        Ok(saved) => Some(saved),
+        Err(_)
+            if backend.sequence_number() == before_snapshot
+                && backend.foreground_app().eq_ignore_ascii_case(&app)
+                && backend.approve_unrestored_copy() =>
+        {
+            None
+        }
+        Err(_) => return Err(SelectionError::CopyDeclined),
+    };
     let seq_before = backend.sequence_number();
 
+    if seq_before != before_snapshot || backend.foreground_app().to_ascii_lowercase() != app {
+        return Err(SelectionError::Backend(
+            "Clipboard or active application changed".into(),
+        ));
+    }
     guard.set(true);
     let _scope = GuardScope(guard);
 
+    let skip_restore = !config.restore_clipboard
+        || config
+            .no_restore
+            .iter()
+            .any(|b| b.eq_ignore_ascii_case(&app));
+    let mut observed = None;
     let result = (|| {
         backend.send_copy().map_err(SelectionError::Backend)?;
         let deadline = Instant::now() + config.poll_budget;
         loop {
-            if backend.sequence_number() != seq_before {
-                break;
+            let seq = backend.sequence_number();
+            if seq != seq_before {
+                let owner = backend.owner();
+                observed = Some(seq);
+                // Wait for the publishing app to finish its burst of writes.
+                std::thread::sleep(Duration::from_millis(45));
+                if let Some(saved) = snapshot.as_ref().filter(|_| !skip_restore) {
+                    if let Some(result) = backend.atomic_selection(saved, seq, owner) {
+                        observed = None;
+                        return result
+                            .map_err(SelectionError::Backend)?
+                            .filter(|s| !s.trim().is_empty())
+                            .ok_or(SelectionError::NoSelection);
+                    }
+                }
+                let (text, stable) = backend
+                    .read_copy(seq, owner)
+                    .map_err(SelectionError::Backend)?;
+                observed = Some(stable);
+                return match text {
+                    Some(text) if !text.trim().is_empty() => Ok(text),
+                    _ => Err(SelectionError::NoSelection),
+                };
             }
             if Instant::now() >= deadline {
                 return Err(SelectionError::NoSelection);
             }
             std::thread::sleep(config.poll_interval);
         }
-        match backend.read_text().map_err(SelectionError::Backend)? {
-            Some(text) if !text.trim().is_empty() => Ok(text),
-            _ => Err(SelectionError::NoSelection),
-        }
     })();
 
     // Restore even on failure: the user's clipboard is sacred.
-    let skip_restore = !config.restore_clipboard
-        || config
-            .no_restore
-            .iter()
-            .any(|b| b.eq_ignore_ascii_case(&app));
-    if !skip_restore {
-        let _ = backend.restore(&snapshot);
+    if observed.is_some_and(|seq| seq != backend.sequence_number()) {
+        return Err(SelectionError::Backend(
+            "clipboard changed during copy".into(),
+        ));
+    }
+    if let (Some(seq), Some(snapshot)) = (observed.filter(|_| !skip_restore), snapshot) {
+        backend
+            .restore(&snapshot, seq)
+            .map_err(SelectionError::Backend)?;
     }
     result
 }
@@ -209,19 +281,41 @@ mod tests {
     }
 
     impl ClipboardBackend for Fake {
+        fn approve_unrestored_copy(&self) -> bool {
+            self.app == "unsupported-approved"
+        }
+        fn selected_text(&self) -> Result<Option<String>, String> {
+            Ok((self.app == "direct").then(|| "selected text".to_owned()))
+        }
         fn sequence_number(&self) -> u32 {
             *self.seq.borrow()
         }
         fn snapshot(&self) -> Result<ClipboardSnapshot, String> {
+            if self.app.starts_with("unsupported") {
+                return Err("cannot serialize".into());
+            }
             *self.snapshot_text.borrow_mut() = self.text.borrow().clone();
             Ok(ClipboardSnapshot {
                 formats: vec![(13, b"old".to_vec())],
             })
         }
-        fn restore(&self, _s: &ClipboardSnapshot) -> Result<(), String> {
+        fn restore(&self, _s: &ClipboardSnapshot, _expected: u32) -> Result<(), String> {
             *self.text.borrow_mut() = self.snapshot_text.borrow().clone();
             *self.restored.borrow_mut() = true;
             Ok(())
+        }
+        fn read_copy(&self, seq: u32, _owner: usize) -> Result<(Option<String>, u32), String> {
+            if self.app == "delayed" || self.app == "newcopy" {
+                *self.seq.borrow_mut() += 1;
+            }
+            Ok((
+                self.read_text()?,
+                if self.app == "delayed" {
+                    self.sequence_number()
+                } else {
+                    seq
+                },
+            ))
         }
         fn read_text(&self) -> Result<Option<String>, String> {
             Ok(self.text.borrow().clone())
@@ -240,6 +334,49 @@ mod tests {
         fn foreground_app(&self) -> String {
             self.app.clone()
         }
+    }
+
+    #[test]
+    fn unsupported_clipboard_needs_explicit_consent() {
+        let fake = Fake::new("unsupported");
+        assert!(matches!(
+            capture_selection(&fake, &SelectionConfig::default(), &SelfTriggerGuard::new()),
+            Err(SelectionError::CopyDeclined)
+        ));
+        assert!(!*fake.copy_sent.borrow());
+        let approved = Fake::new("unsupported-approved");
+        assert_eq!(
+            capture_selection(
+                &approved,
+                &SelectionConfig::default(),
+                &SelfTriggerGuard::new()
+            )
+            .unwrap(),
+            "selected words"
+        );
+        assert!(!*approved.restored.borrow());
+    }
+
+    #[test]
+    fn delayed_publication_restores_but_independent_copy_wins() {
+        for app in ["delayed", "newcopy"] {
+            let fake = Fake::new(app);
+            let result =
+                capture_selection(&fake, &SelectionConfig::default(), &SelfTriggerGuard::new());
+            assert_eq!(result.is_ok(), app == "delayed");
+            assert_eq!(*fake.restored.borrow(), app == "delayed");
+        }
+    }
+    #[test]
+    fn text_range_leaves_clipboard_untouched() {
+        let fake = Fake::new("direct");
+        assert_eq!(
+            capture_selection(&fake, &SelectionConfig::default(), &SelfTriggerGuard::new())
+                .unwrap(),
+            "selected text"
+        );
+        assert!(fake.snapshot_text.borrow().is_none());
+        assert!(!*fake.copy_sent.borrow());
     }
 
     #[test]
@@ -263,7 +400,7 @@ mod tests {
     }
 
     #[test]
-    fn no_selection_times_out_but_restores() {
+    fn no_selection_leaves_unchanged_clipboard_alone() {
         let mut fake = Fake::new("notepad.exe");
         fake.copy_sets_text = None;
         let mut config = SelectionConfig::default();
@@ -271,7 +408,7 @@ mod tests {
         config.poll_interval = Duration::from_millis(10);
         let err = capture_selection(&fake, &config, &SelfTriggerGuard::new()).unwrap_err();
         assert_eq!(err, SelectionError::NoSelection);
-        assert!(*fake.restored.borrow());
+        assert!(!*fake.restored.borrow());
     }
 
     #[test]

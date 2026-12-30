@@ -1,7 +1,7 @@
 # FusionDesk 架构方案要点
 
 > 本文件保存项目发起人（Gui）给出的完整架构方案要点，作为 M1–M5 的施工依据。
-> 原始方案的核心矛盾：PixPin 级毫秒截图/贴图/录屏（原生 GPU、低延迟）+ Pot 级划词翻译/并行接口/JS 插件（富排版、扩展生态）+ 自由开关模块与极限省内存 + 自定义皮肤。
+> 原始方案的核心矛盾：毫秒级截图/贴图。
 > 解法：**微内核守护进程 + 按需子进程池 + 双端统一 Token 皮肤引擎**。
 
 ## 1. 路线选型
@@ -18,7 +18,7 @@
 
 单二进制多角色 `--role=core|capture|ocr|media|plugin|ui`：
 
-- **core**（常驻）：托盘、热键、剪贴板监听、HTTP RPC `127.0.0.1:60828`（兼容 Pot 路由）、FeatureManager、皮肤分发、Reaper 看门狗。单线程运行时。
+- **core**（常驻）：托盘、热键、剪贴板监听、HTTP RPC `127.0.0.1:60828`（本地 RPC 路由）、FeatureManager、皮肤分发、Reaper 看门狗。单线程运行时。
 - **capture**（原生，无 WebView）：DXGI/WGC/ScreenCaptureKit 抓屏、混合 DPI 覆盖层、UIA/AX 探测、矢量标注、静态贴图、DWM Thumbnail 实时贴图、贴图 OCR 选字叠加。
 - **ocr**：ONNX + PP-OCR、二维码、自动马赛克（正则校验 + 人脸聚类）、智能擦除（Telea/量化 LaMa）；懒加载单模型，Session 互斥。
 - **media**：滚动长图（行差分 + 1D 梯度 + ZNCC + 回滚栈 + 2048px 瓦片）、FFmpeg 录屏/GIF/WebP、WASAPI 混音。
@@ -45,7 +45,7 @@
 1. 框选→零落盘原位直译（SHM→OCR→并发翻译→原位覆写或对照面板）
 2. 贴图内拖选单词→翻译/发音/Anki
 3. 长截图→自动打码/文档翻译
-4. 统一 RPC 总线兼容 Pot 生态 + FusionDesk 扩展路由
+4. 统一 RPC 总线本地 RPC + FusionDesk 扩展路由
 
 划词取词三轨：热键模拟复制（剪贴板备份/恢复、序列号轮询、防死循环标志、IDE 黑名单）、X11 PRIMARY、外部工具 RPC。
 

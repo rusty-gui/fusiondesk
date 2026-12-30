@@ -68,7 +68,13 @@ pub enum AnnotationItem {
         size: u32,
     },
     /// Pixelate `rect` into `block`x`block` averaged cells.
-    Mosaic { rect: Rect, block: u32 },
+    Mosaic {
+        rect: Rect,
+        block: u32,
+    },
+    Inpaint {
+        rect: Rect,
+    },
 }
 
 /// Ordered annotation list with undo/redo.
@@ -179,6 +185,7 @@ impl AnnotationItem {
             } => {
                 draw_text(fb, *pos, text, *color, *size);
             }
+            AnnotationItem::Inpaint { rect } => fill_background(fb, *rect),
             AnnotationItem::Mosaic { rect, block } => {
                 draw_mosaic(fb, *rect, (*block).max(1));
             }
@@ -330,12 +337,58 @@ fn draw_pen(fb: &mut FrameBuffer, points: &[Point], color: Color, width: u32) {
     }
 }
 
+/// Interpolate from pixels outside the mask. No scratch frame or model required.
+fn fill_background(fb: &mut FrameBuffer, rect: Rect) {
+    let Some(r) = rect.intersect(Rect::new(0, 0, fb.width as i32, fb.height as i32)) else {
+        return;
+    };
+    let blend = |a: Option<[u8; 4]>, b: Option<[u8; 4]>, i: i32, n: i32| match (a, b) {
+        (Some(l), Some(h)) => Some(std::array::from_fn::<_, 4, _>(|k| {
+            ((l[k] as i64 * (n - i) as i64 + h[k] as i64 * i as i64 + n as i64 / 2) / n as i64)
+                as u8
+        })),
+        (a, b) => a.or(b),
+    };
+    for y in r.y..r.bottom() {
+        let left = fb.pixel((r.x - 1) as u32, y as u32);
+        let right = fb.pixel(r.right() as u32, y as u32);
+        for x in r.x..r.right() {
+            let h = blend(left, right, x - r.x + 1, r.width + 1);
+            let v = blend(
+                fb.pixel(x as u32, (r.y - 1) as u32),
+                fb.pixel(x as u32, r.bottom() as u32),
+                y - r.y + 1,
+                r.height + 1,
+            );
+            fb.set_pixel_i32(x, y, blend(h, v, 1, 2).unwrap_or([0, 0, 0, 255]));
+        }
+    }
+}
+
+#[test]
+fn background_fill_uses_only_exterior_samples() {
+    let mut fb = FrameBuffer::new(5, 3);
+    for y in 0..3 {
+        for x in 0..5 {
+            fb.set_pixel(x, y, [x as u8 * 20, 0, 0, 255]);
+        }
+    }
+    let rect = Rect::new(1, 0, 3, 3);
+    fb.fill_rect(rect, [255; 4]);
+    AnnotationItem::Inpaint { rect }.rasterize(&mut fb);
+    for x in 0..5 {
+        assert_eq!(fb.pixel(x, 1), Some([x as u8 * 20, 0, 0, 255]));
+    }
+    fill_background(&mut fb, Rect::new(-1, -1, 8, 8));
+    assert_eq!(fb.pixel(0, 0), Some([0, 0, 0, 255]));
+}
+
 fn draw_mosaic(fb: &mut FrameBuffer, rect: Rect, block: u32) {
     let bounds = Rect::new(0, 0, fb.width as i32, fb.height as i32);
     let Some(r) = rect.intersect(bounds) else {
         return;
     };
-    let block = block as i32;
+    let block = block.clamp(1, i32::MAX as u32) as i32;
     let mut cy = r.y;
     while cy < r.bottom() {
         let cell_h = block.min(r.bottom() - cy);

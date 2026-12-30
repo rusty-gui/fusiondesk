@@ -1,6 +1,6 @@
 //! Built-in translation services + parallel dispatch.
 //!
-//! Services are addressed as `name@uuid` instances (Pot-style), so the
+//! Services are addressed as `name@uuid` instances (instance-style), so the
 //! same provider can be configured twice with different keys/models and
 //! run concurrently. API keys are read from environment variables by the
 //! caller and held only in memory — never written to disk or the repo.
@@ -98,6 +98,14 @@ impl ServiceRegistry {
         }
         self.instances.insert(id.clone(), service);
         id
+    }
+
+    pub fn only(&self, id: &str) -> Option<Self> {
+        let service = self.instances.get(id)?.clone();
+        Some(Self {
+            instances: HashMap::from([(id.to_owned(), service)]),
+            order: vec![id.to_owned()],
+        })
     }
 
     pub fn instance_ids(&self) -> &[String] {
@@ -338,7 +346,17 @@ impl TranslateService for MyMemory {
             return Err("cancelled".into());
         }
         // MyMemory has no auto-detect; default source en unless given.
-        let from = if req.from == "auto" { "en" } else { &req.from };
+        let from = if req.from != "auto" {
+            &req.from
+        } else if req
+            .text
+            .chars()
+            .any(|c| matches!(c,'\u{3400}'..='\u{9fff}'|'\u{f900}'..='\u{faff}'))
+        {
+            "zh-CN"
+        } else {
+            "en"
+        };
         let mut url = format!(
             "https://api.mymemory.translated.net/get?q={}&langpair={}|{}",
             url_encode(&req.text),
@@ -451,7 +469,9 @@ impl TranslateService for OpenAiCompat {
         use std::io::BufRead;
         let mut parser = SseParser::default();
         let mut out = String::new();
-        for line in std::io::BufReader::new(resp.into_reader()).lines() {
+        use std::io::Read;
+        let mut stream = std::io::BufReader::new(resp.into_reader()).take((1 << 20) + 1);
+        for line in stream.by_ref().lines() {
             if cancel.is_cancelled() {
                 return Err("cancelled".into());
             }
@@ -462,6 +482,9 @@ impl TranslateService for OpenAiCompat {
             if parser.done {
                 break;
             }
+        }
+        if stream.limit() == 0 {
+            return Err("openai stream exceeds 1 MiB".into());
         }
         let out = out.trim().to_string();
         if out.is_empty() {
@@ -696,5 +719,20 @@ mod tests {
     fn url_encode_utf8() {
         assert_eq!(url_encode("a b&c"), "a%20b%26c");
         assert_eq!(url_encode("你好"), "%E4%BD%A0%E5%A5%BD");
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+    #[test]
+    fn retry_never_falls_back_to_all_providers() {
+        let reg = default_registry();
+        let id = &reg.instance_ids()[0];
+        assert_eq!(
+            reg.only(id).unwrap().instance_ids(),
+            std::slice::from_ref(id)
+        );
+        assert!(reg.only("unknown@missing").is_none());
     }
 }
