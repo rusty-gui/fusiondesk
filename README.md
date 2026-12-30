@@ -4,7 +4,7 @@
 
 FusionDesk 把截图、贴图、OCR、划词翻译、JS 插件与自定义皮肤做成「微内核守护进程 + 按需子进程池」：重型模块（OCR、录屏、WebView UI）只在用时启动，闲置超时直接退出进程，由操作系统 100% 回收物理内存。没开启的功能不占内存、不抢热键、不装钩子。
 
-> 状态：**v1.0.0（M1–M5 全阶段）**，见 [docs/m5.md](docs/m5.md)。内存与延迟数字为设计目标，待 Windows 实测，不作实测宣称。
+> 状态：**v1.2.0（M1–M5 + 审查修复 + 苹果风动效）**，见 [docs/m5.md](docs/m5.md)。内存与延迟数字为设计目标，待 Windows 实测，不作实测宣称。
 
 ## 为什么多进程
 
@@ -65,7 +65,14 @@ curl "http://127.0.0.1:60828/feature/disable?id=ocr.local"
 
 功能与交互参考 PixPin、Pot、ShareX、Flameshot 等同类软件的公开行为与文档，**只学方法、不复制代码**；Pot 为 GPL-3.0，其代码不进入本仓库。本项目 MIT，见 [LICENSE](LICENSE)。
 
-## 使用说明（v1.0.0）
+## 动效（v1.2.0，苹果风）
+
+- **规范**：spring `cubic-bezier(.34,1.56,.64,1)` 过冲回弹；时长分级 120ms 微交互 / 250ms 状态 / 450ms 弹窗；只动画 `transform`+`opacity`；Liquid Glass 毛玻璃（backdrop blur+saturate、半透明填充、发丝边框、多层柔影）。
+- **WebView**（翻译窗/设置/皮肤编辑器）：按钮按压 squash（scale .96）回弹、hover lift、设置滑动 pill、卡片 staggered fade-rise 入场、弹窗从 .96 放大、骨架 shimmer、耗时数字滚动。
+- **原生**（截图工具栏/贴图）：工具栏淡入上浮、hover 高亮交叉淡入、贴图 scale+淡入；16ms 定时器仅动画期间存在，**截图冻结路径零动画延迟**。
+- **开关**：设置页「动效」全开/减弱/关，持久化到 features.json `motion_mode`；减弱=80ms 纯淡入，关=无动画；同时尊重系统 `prefers-reduced-motion`。皮肤 tokens.json 的 `motion` 段可覆盖曲线/时长/按压 scale/stagger/毛玻璃参数，皮肤编辑器有动效滑杆。
+
+## 使用说明（v1.2.0）
 
 下载 Release 的 `fusiondesk-portable.zip` 解压，运行 `fusiondesk.exe`（core 常驻托盘）。
 热键：截图 Ctrl+Alt+A、划词翻译 Alt+D、截图翻译 Alt+S、皮肤急救重置 Ctrl+Shift+Alt+R（以 features.json 为准）。

@@ -216,7 +216,11 @@ pub struct FeaturesFile {
     pub features: HashMap<String, FeatureConfig>,
     #[serde(default = "default_theme")]
     pub theme_id: String,
+    /// "full" | "reduced" | "off" — Apple-style UI motion (v1.2).
+    #[serde(default = "default_motion")]
+    pub motion_mode: String,
 }
+fn default_motion() -> String { "full".into() }
 fn default_theme() -> String { "default-dark".into() }
 fn default_preset() -> String {
     "full".into()
@@ -258,6 +262,7 @@ impl Default for FeaturesFile {
             media_idle_unload_secs: default_media_ttl(),
             features,
             theme_id: default_theme(),
+            motion_mode: default_motion(),
         }
     }
 }
@@ -623,5 +628,10 @@ mod tests {
         assert_eq!(back.features.len(), CATALOGUE.len());
         assert!(back.features[feature::CAPTURE_BASIC.0].enabled);
         assert!(!back.features[feature::RECORD_SCREEN.0].enabled);
+        assert_eq!(back.motion_mode, "full");
+        // Old config without motion_mode loads as full.
+        let old: FeaturesFile =
+            serde_json::from_str(r#"{"schema_version":1,"features":{}}"#).unwrap();
+        assert_eq!(old.motion_mode, "full");
     }
 }

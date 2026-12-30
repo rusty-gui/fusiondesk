@@ -78,11 +78,17 @@ fn run_ui() {
             .unwrap_or("balanced"),
     )
     .unwrap_or_default();
+    let motion = payload
+        .get("motion_mode")
+        .and_then(|m| m.as_str())
+        .unwrap_or("full")
+        .to_string();
     let html = if page == "skin_editor" {
         let tokens = serde_json::to_string(&fusion_theme::default_dark()).unwrap_or_default();
-        fusion_ui::pages::skin_editor_page(&tokens)
+        fusion_ui::pages::skin_editor_page(&tokens, &motion)
     } else if page == "settings" {
         let cfg = FeaturesFile::load(&config_path()).unwrap_or_default();
+        let motion = cfg.motion_mode.clone();
         let features: Vec<(String, bool)> = CATALOGUE
             .iter()
             .map(|spec| {
@@ -90,7 +96,7 @@ fn run_ui() {
                 (spec.id.to_string(), enabled)
             })
             .collect();
-        fusion_ui::pages::settings_page(mode.as_str(), &features)
+        fusion_ui::pages::settings_page(mode.as_str(), &motion, &features)
     } else {
         let state: fusion_ui::pages::TranslatePageState = serde_json::from_value(
             payload.get("state").cloned().unwrap_or_default(),
@@ -101,7 +107,7 @@ fn run_ui() {
             to: "zh-CN".into(),
             cards: Vec::new(),
         });
-        fusion_ui::pages::translate_page(&state)
+        fusion_ui::pages::translate_page(&state, &motion)
     };
     #[cfg(feature = "webview")]
     {
@@ -172,6 +178,10 @@ fn handle_ui_ipc(msg: &str) {
                 let mode = v.get("mode").and_then(|m| m.as_str()).unwrap_or("balanced");
                 rpc_call("/ui/mode", Some(serde_json::json!({"mode": mode})))
             }
+            "motion_mode" => {
+                let mode = v.get("mode").and_then(|m| m.as_str()).unwrap_or("full");
+                rpc_call("/ui/motion", Some(serde_json::json!({"mode": mode})))
+            }
             "copy" | "tts" | "translate_retry" => {
                 rpc_call("/ui/command", Some(v.clone()))
             }
@@ -203,8 +213,19 @@ fn rpc_call(path: &str, body: Option<serde_json::Value>) -> Result<String, Strin
     if resp.contains(" 200 ") { Ok(resp) } else { Err(resp) }
 }
 
-fn spawn_ui(payload: serde_json::Value) -> Result<(), String> {
+fn spawn_ui(mut payload: serde_json::Value) -> Result<(), String> {
     use std::io::Write;
+    // Inject persisted motion (and ui) mode so every page honors the
+    // user's setting without each caller threading config through.
+    if payload.get("motion_mode").is_none() || payload.get("ui_mode").is_none() {
+        let cfg = FeaturesFile::load(&config_path()).unwrap_or_default();
+        if let Some(obj) = payload.as_object_mut() {
+            obj.entry("motion_mode")
+                .or_insert_with(|| serde_json::json!(cfg.motion_mode));
+            obj.entry("ui_mode")
+                .or_insert_with(|| serde_json::json!(cfg.memory_profile));
+        }
+    }
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut child = std::process::Command::new(exe)
         .arg("--role=ui")
@@ -263,6 +284,15 @@ fn persist_features(manager: &FeatureManager, profile: Option<&str>, theme: Opti
     if let Some(t) = theme { cfg.theme_id = t.to_string(); }
     if let Err(e) = cfg.save(&path) {
         eprintln!("fusion-core: persist features: {e}");
+    }
+}
+
+fn persist_motion(mode: &str) {
+    let path = config_path();
+    let mut cfg = FeaturesFile::load(&path).unwrap_or_default();
+    cfg.motion_mode = mode.to_string();
+    if let Err(e) = cfg.save(&path) {
+        eprintln!("fusion-core: persist motion: {e}");
     }
 }
 
@@ -506,6 +536,16 @@ fn run_core() {
                     return (400, serde_json::json!({"error": "invalid ui mode"}).to_string());
                 }
                 persist_features(&mgr.lock().unwrap(), Some(mode), None);
+                (200, serde_json::json!({"ok": true, "mode": mode}).to_string())
+            }
+            "/ui/motion" => {
+                let body: serde_json::Value =
+                    serde_json::from_str(&req.body).unwrap_or_else(|_| serde_json::json!({}));
+                let mode = body.get("mode").and_then(|m| m.as_str()).unwrap_or("full");
+                if fusion_proto::MotionMode::from_str(mode).is_none() {
+                    return (400, serde_json::json!({"error": "invalid motion mode"}).to_string());
+                }
+                persist_motion(mode);
                 (200, serde_json::json!({"ok": true, "mode": mode}).to_string())
             }
             "/ui/command" => {

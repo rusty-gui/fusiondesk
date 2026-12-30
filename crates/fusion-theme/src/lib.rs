@@ -101,6 +101,7 @@ pub fn load_tokens(json: &str, dark: bool) -> Result<ThemeTokens, ThemeError> {
     merged.material = parsed.material;
     merged.capture = parsed.capture;
     merged.typography = parsed.typography;
+    merged.motion = parsed.motion;
     validate(&merged)?;
     Ok(merged)
 }
@@ -147,6 +148,38 @@ pub fn validate(t: &ThemeTokens) -> Result<(), ThemeError> {
             field: "capture.selectionBorderWidth",
             value: t.capture.selection_border_width as f64,
         });
+    }
+    // Motion tokens: bounded so a skin cannot make the UI unusable
+    // (multi-second animations, invisible press targets, NaN curves).
+    let m = &t.motion;
+    let bad = |field: &'static str, value: f64| ThemeError::OutOfRange { field, value };
+    if m.spring.iter().any(|v| !v.is_finite())
+        || !(0.0..=1.0).contains(&m.spring[0])
+        || !(0.0..=1.0).contains(&m.spring[2])
+        || !(-2.0..=3.0).contains(&m.spring[1])
+        || !(-2.0..=3.0).contains(&m.spring[3])
+    {
+        return Err(bad("motion.spring", m.spring[1] as f64));
+    }
+    for (field, v, max) in [
+        ("motion.microMs", m.micro_ms, 1000),
+        ("motion.stateMs", m.state_ms, 2000),
+        ("motion.pageMs", m.page_ms, 3000),
+        ("motion.staggerMs", m.stagger_ms, 500),
+        ("motion.glassBlurPx", m.glass_blur_px, 64),
+    ] {
+        if v > max {
+            return Err(bad(field, v as f64));
+        }
+    }
+    if !(0.8..=1.0).contains(&m.press_scale) {
+        return Err(bad("motion.pressScale", m.press_scale as f64));
+    }
+    if !(0.0..=64.0).contains(&m.rise_px) {
+        return Err(bad("motion.risePx", m.rise_px as f64));
+    }
+    if !(0.0..=4.0).contains(&m.glass_saturate) {
+        return Err(bad("motion.glassSaturate", m.glass_saturate as f64));
     }
     if !(10..=24).contains(&t.typography.base_font_size) {
         return Err(ThemeError::OutOfRange {
@@ -227,6 +260,26 @@ pub fn tokens_to_css_vars(t: &ThemeTokens) -> String {
         t.typography.base_font_size
     ));
     css.push_str(&format!("  --line-height: {};\n", t.typography.line_height));
+    // Motion + Liquid-Glass tokens (v1.2). Pages animate transform /
+    // opacity only, driven by these variables, so a skin retunes the
+    // feel without touching page CSS.
+    let m = &t.motion;
+    css.push_str(&format!(
+        "  --motion-spring: cubic-bezier({}, {}, {}, {});\n",
+        m.spring[0], m.spring[1], m.spring[2], m.spring[3]
+    ));
+    css.push_str(&format!("  --motion-micro: {}ms;\n", m.micro_ms));
+    css.push_str(&format!("  --motion-state: {}ms;\n", m.state_ms));
+    css.push_str(&format!("  --motion-page: {}ms;\n", m.page_ms));
+    css.push_str(&format!("  --motion-press-scale: {};\n", m.press_scale));
+    css.push_str(&format!("  --motion-stagger: {}ms;\n", m.stagger_ms));
+    css.push_str(&format!("  --motion-rise: {}px;\n", m.rise_px));
+    css.push_str(&format!("  --glass-blur: {}px;\n", m.glass_blur_px));
+    css.push_str(&format!("  --glass-saturate: {};\n", m.glass_saturate));
+    css.push_str(&format!(
+        "  --motion-reduced: {};\n",
+        if m.reduced_motion { 1 } else { 0 }
+    ));
     css.push_str("}\n");
     css
 }
@@ -264,6 +317,52 @@ pub fn contrast_ratio(a: &str, b: &str) -> Option<f32> {
     Some((hi + 0.05) / (lo + 0.05))
 }
 
+/// Evaluate a CSS cubic-bezier easing at progress `x` (0..=1).
+/// Newton iteration with bisection fallback, same math the WebView
+/// applies to `--motion-spring`, so native toolbar/pin motion matches
+/// the WebView pages frame for frame. Overshooting y (spring) is
+/// preserved: the result may exceed 1.0 mid-flight.
+pub fn cubic_bezier_y(curve: [f32; 4], x: f32) -> f32 {
+    let x = x.clamp(0.0, 1.0);
+    if x == 0.0 || x == 1.0 {
+        return x;
+    }
+    let (x1, y1, x2, y2) = (curve[0], curve[1], curve[2], curve[3]);
+    let bez = |t: f32, a: f32, b: f32| {
+        let u = 1.0 - t;
+        3.0 * u * u * t * a + 3.0 * u * t * t * b + t * t * t
+    };
+    let deriv = |t: f32, a: f32, b: f32| {
+        let u = 1.0 - t;
+        3.0 * u * u * a + 6.0 * u * t * (b - a) + 3.0 * t * t * (1.0 - b)
+    };
+    let mut t = x;
+    for _ in 0..8 {
+        let err = bez(t, x1, x2) - x;
+        if err.abs() < 1e-6 {
+            break;
+        }
+        let d = deriv(t, x1, x2);
+        if d.abs() < 1e-6 {
+            break;
+        }
+        t = (t - err / d).clamp(0.0, 1.0);
+    }
+    // Bisection polish if Newton stalled (flat derivative regions).
+    if (bez(t, x1, x2) - x).abs() > 1e-4 {
+        let (mut lo, mut hi) = (0.0f32, 1.0f32);
+        for _ in 0..24 {
+            t = (lo + hi) / 2.0;
+            if bez(t, x1, x2) < x {
+                lo = t;
+            } else {
+                hi = t;
+            }
+        }
+    }
+    bez(t, y1, y2)
+}
+
 /// Pre-converted render values for the native capture overlay.
 ///
 /// `ThemeTokens` stores colors as hex strings (the skin file format); parsing
@@ -298,6 +397,8 @@ pub struct ThemeRenderCache {
     pub selection_border_width: f32,
     pub base_font_size: f32,
     pub line_height: f32,
+    /// Motion tokens pre-converted for the native overlay/pin painter.
+    pub motion: fusion_proto::MotionSpec,
     /// Monotonic theme generation; starts at the value passed to
     /// [`Self::from_tokens`] and increments on every update.
     pub version: u64,
@@ -346,6 +447,7 @@ impl ThemeRenderCache {
             selection_border_width: t.capture.selection_border_width,
             base_font_size: t.typography.base_font_size as f32,
             line_height: t.typography.line_height,
+            motion: t.motion.clone(),
             version,
             needs_redraw: true,
         }
@@ -397,6 +499,51 @@ mod tests {
         let css = tokens_to_css_vars(&default_dark());
         assert!(css.contains("--color-text-primary: #F4F4F5;"));
         assert!(css.contains("--radius-window: 12px;"));
+    }
+
+    #[test]
+    fn motion_tokens_merge_validate_and_css() {
+        let t = load_tokens(
+            r#"{"motion":{"micro_ms":90,"press_scale":0.94,"reduced_motion":true}}"#,
+            true,
+        )
+        .unwrap();
+        assert_eq!(t.motion.micro_ms, 90);
+        assert_eq!(t.motion.state_ms, 250); // default kept
+        assert!(t.motion.reduced_motion);
+        let css = tokens_to_css_vars(&t);
+        assert!(css.contains("--motion-spring: cubic-bezier(0.34, 1.56, 0.64, 1);"), "{css}");
+        assert!(css.contains("--motion-micro: 90ms;"));
+        assert!(css.contains("--motion-press-scale: 0.94;"));
+        assert!(css.contains("--glass-blur: 24px;"));
+        assert!(css.contains("--glass-saturate: 1.8;"));
+        assert!(css.contains("--motion-reduced: 1;"));
+        // Absurd motion values are rejected, not clamped silently.
+        for json in [
+            r#"{"motion":{"page_ms":99999}}"#,
+            r#"{"motion":{"press_scale":0.5}}"#,
+            r#"{"motion":{"spring":[2.0,1.56,0.64,1.0]}}"#,
+            r#"{"motion":{"glass_saturate":9.0}}"#,
+        ] {
+            assert!(
+                matches!(load_tokens(json, true), Err(ThemeError::OutOfRange { .. })),
+                "{json}"
+            );
+        }
+    }
+
+    #[test]
+    fn spring_bezier_overshoots_and_lands() {
+        let spring = [0.34, 1.56, 0.64, 1.0];
+        assert_eq!(cubic_bezier_y(spring, 0.0), 0.0);
+        assert_eq!(cubic_bezier_y(spring, 1.0), 1.0);
+        // Mid-flight overshoot is the whole point of the spring curve.
+        let peak = (0..=100)
+            .map(|i| cubic_bezier_y(spring, i as f32 / 100.0))
+            .fold(0.0f32, f32::max);
+        assert!(peak > 1.05 && peak < 1.2, "peak {peak}");
+        // Linear curve stays linear.
+        assert!((cubic_bezier_y([0.0, 0.0, 1.0, 1.0], 0.37) - 0.37).abs() < 0.01);
     }
 
     #[test]

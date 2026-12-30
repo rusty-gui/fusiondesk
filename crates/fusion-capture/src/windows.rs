@@ -343,6 +343,46 @@ struct OverlayState {
     /// Post-selection editing phase (toolbar); inactive while dragging.
     editor: EditorState,
     outcome: Option<OverlayOutcome>,
+    /// User motion setting + toolbar entrance / hover animations.
+    /// Animations start only after the freeze + selection, so the
+    /// capture path itself has zero animation delay.
+    motion: crate::motion::MotionMode,
+    toolbar_anim: crate::motion::Anim,
+    hover_anim: crate::motion::Anim,
+    hover_entering: bool,
+}
+
+/// Read `motion_mode` from features.json (same config core writes),
+/// env `FUSIONDESK_MOTION` wins. Minimal scan: capture has no serde
+/// dependency by design.
+fn motion_mode() -> crate::motion::MotionMode {
+    if let Ok(v) = std::env::var("FUSIONDESK_MOTION") {
+        if let Some(m) = crate::motion::MotionMode::from_str(v.trim()) {
+            return m;
+        }
+    }
+    let path = std::env::var("FUSIONDESK_CONFIG").map(std::path::PathBuf::from).unwrap_or_else(|_| {
+        let base = std::env::var("APPDATA").unwrap_or_else(|_| ".".into());
+        std::path::Path::new(&base).join("FusionDesk").join("features.json")
+    });
+    if let Ok(text) = std::fs::read_to_string(path) {
+        if let Some(at) = text.find("\"motion_mode\"") {
+            let rest = &text[at..];
+            for name in ["full", "reduced", "off"] {
+                if rest[..rest.len().min(64)].contains(&format!("\"{name}\"")) {
+                    return crate::motion::MotionMode::from_str(name).unwrap();
+                }
+            }
+        }
+    }
+    crate::motion::MotionMode::Full
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 impl OverlayState {
@@ -378,6 +418,11 @@ static OVERLAY: Mutex<Option<OverlayState>> = Mutex::new(None);
 struct PinWindowState {
     image: FrameBuffer,
     pin: PinState,
+    motion: crate::motion::MotionMode,
+    entrance: crate::motion::Anim,
+    /// Resting geometry the entrance scale animates around.
+    rest_pos: FPoint,
+    rest_size: (u32, u32),
 }
 
 static PINS: Mutex<Vec<(isize, PinWindowState)>> = Mutex::new(Vec::new());
@@ -404,6 +449,10 @@ pub fn run_capture_flow() -> Result<Option<Rect>, String> {
         selection: SelectionState::Idle,
         editor: EditorState::new(),
         outcome: None,
+        motion: motion_mode(),
+        toolbar_anim: crate::motion::Anim::done(),
+        hover_anim: crate::motion::Anim::done(),
+        hover_entering: false,
     });
     let outcome = overlay::run(bounds);
     // Take the state out *before* opening any pin window: the crop is
@@ -518,11 +567,18 @@ mod overlay {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
-        GetMessageW, LoadCursorW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
-        SetLayeredWindowAttributes, ShowWindow, TranslateMessage, IDC_CROSS, LWA_ALPHA, MSG,
-        SW_SHOW, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT,
-        WM_RBUTTONDOWN, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        GetMessageW, KillTimer, LoadCursorW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
+        SetLayeredWindowAttributes, SetTimer, ShowWindow, TranslateMessage, IDC_CROSS, LWA_ALPHA,
+        MSG, SW_SHOW, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+        WM_PAINT, WM_RBUTTONDOWN, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST, WS_POPUP,
     };
+
+    /// Animation frame timer; exists only while an animation runs.
+    const ANIM_TIMER: usize = 1;
+    unsafe fn arm_anim_timer(hwnd: HWND) {
+        SetTimer(hwnd, ANIM_TIMER, 16, None);
+    }
 
     /// Not exported by windows-sys 0.59; the documented value.
     const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -704,11 +760,20 @@ mod overlay {
                                 if let Some(layout) = s.editor.layout(s.local_bounds()) {
                                     let local = to_local(p, s.captured.origin);
                                     repaint = s.editor.update_hover(&layout, local);
+                                    if repaint {
+                                        s.hover_entering = s.editor.hover().is_some();
+                                        s.hover_anim = crate::motion::Anim::new(
+                                            super::now_ms(),
+                                            crate::motion::MICRO_MS,
+                                            s.motion,
+                                        );
+                                    }
                                 }
                             }
                         }
                     }
                     if repaint {
+                        arm_anim_timer(hwnd);
                         InvalidateRect(hwnd, std::ptr::null(), 0);
                     }
                     0
@@ -718,10 +783,37 @@ mod overlay {
                     if let Ok(mut guard) = OVERLAY.lock() {
                         if let Some(s) = guard.as_mut() {
                             repaint = s.editor.clear_hover();
+                            if repaint {
+                                s.hover_entering = false;
+                                s.hover_anim = crate::motion::Anim::new(
+                                    super::now_ms(),
+                                    crate::motion::MICRO_MS,
+                                    s.motion,
+                                );
+                            }
                         }
                     }
                     if repaint {
+                        arm_anim_timer(hwnd);
                         InvalidateRect(hwnd, std::ptr::null(), 0);
+                    }
+                    0
+                }
+                WM_TIMER => {
+                    let now = super::now_ms();
+                    let running = OVERLAY
+                        .lock()
+                        .ok()
+                        .and_then(|g| {
+                            g.as_ref().map(|s| {
+                                s.toolbar_anim.is_running(now)
+                                    || s.hover_anim.is_running(now)
+                            })
+                        })
+                        .unwrap_or(false);
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                    if !running {
+                        KillTimer(hwnd, ANIM_TIMER);
                     }
                     0
                 }
@@ -741,9 +833,15 @@ mod overlay {
                             // plain click (no area) stays selecting.
                             if let Some(rect) = s.selection.mouse_up(p, bounds) {
                                 s.editor.begin_editing(rect);
+                                s.toolbar_anim = crate::motion::Anim::new(
+                                    super::now_ms(),
+                                    crate::motion::STATE_MS,
+                                    s.motion,
+                                );
                             }
                         }
                     }
+                    arm_anim_timer(hwnd);
                     InvalidateRect(hwnd, std::ptr::null(), 0);
                     0
                 }
@@ -819,7 +917,15 @@ mod overlay {
         hover: Option<ToolbarAction>,
         error: Option<&str>,
         tooltip: Option<&str>,
+        alpha: f32,
+        y_offset: i32,
+        hover_blend: f32,
     ) {
+        // Entrance fade-rise: shift the whole bar and blend its colors
+        // toward the frozen frame's darkness (GDI has no per-fill
+        // alpha); hover highlight cross-fades via color lerp.
+        let shift = |r: Rect| Rect::new(r.x, r.y + y_offset, r.width, r.height);
+        let fade = |c: u32| crate::motion::lerp_color(0x00101010, c, alpha);
         // CJK-capable UI font for button captions.
         let face = wide("Microsoft YaHei UI");
         let font = CreateFontW(
@@ -846,17 +952,18 @@ mod overlay {
         SetBkMode(hdc, TRANSPARENT as i32);
 
         // Bar background (dark, rounded).
-        let bar_brush = CreateSolidBrush(0x002B1B18); // #181B2B-ish dark
+        let bar_brush = CreateSolidBrush(fade(0x002B1B18)); // #181B2B-ish dark
         let bar_pen = CreatePen(PS_SOLID, 1, 0x004A4038);
         if !bar_brush.is_null() && !bar_pen.is_null() {
             let old_brush = SelectObject(hdc, bar_brush);
             let old_pen = SelectObject(hdc, bar_pen);
+            let bar = shift(layout.bar);
             RoundRect(
                 hdc,
-                layout.bar.x,
-                layout.bar.y,
-                layout.bar.right(),
-                layout.bar.bottom(),
+                bar.x,
+                bar.y,
+                bar.right(),
+                bar.bottom(),
                 10,
                 10,
             );
@@ -876,11 +983,11 @@ mod overlay {
             let bg = if !button.enabled {
                 0x00332E2A
             } else if hovered {
-                0x00F6823B
+                crate::motion::lerp_color(0x00453B33, 0x00F6823B, hover_blend)
             } else {
                 0x00453B33
             };
-            fill(hdc, button.rect, bg);
+            fill(hdc, shift(button.rect), fade(bg));
             SetTextColor(
                 hdc,
                 if button.enabled {
@@ -890,7 +997,7 @@ mod overlay {
                 },
             );
             let label = wide(button.label());
-            let mut rc = win_rect(button.rect);
+            let mut rc = win_rect(shift(button.rect));
             DrawTextW(
                 hdc,
                 label.as_ptr(),
@@ -902,12 +1009,12 @@ mod overlay {
 
         // Error strip under the toolbar: red text, editing continues.
         if let Some(error) = error {
-            fill(hdc, layout.error_bar, 0x0014143C); // dark red-brown bg
+            fill(hdc, shift(layout.error_bar), fade(0x0014143C)); // dark red-brown bg
             SetTextColor(hdc, 0x005050FF); // bright red text (BGR)
             let text = wide(error);
             let mut rc = win_rect(Rect::new(
                 layout.error_bar.x + 8,
-                layout.error_bar.y,
+                layout.error_bar.y + y_offset,
                 (layout.error_bar.width - 16).max(0),
                 layout.error_bar.height,
             ));
@@ -922,12 +1029,12 @@ mod overlay {
 
         // Hover tooltip (disabled 标注 explanation).
         if let Some(tooltip) = tooltip {
-            fill(hdc, layout.tooltip_bar, 0x002B1B18);
+            fill(hdc, shift(layout.tooltip_bar), fade(0x002B1B18));
             SetTextColor(hdc, 0x00D8D8D8);
             let text = wide(tooltip);
             let mut rc = win_rect(Rect::new(
                 layout.tooltip_bar.x + 8,
-                layout.tooltip_bar.y,
+                layout.tooltip_bar.y + y_offset,
                 (layout.tooltip_bar.width - 16).max(0),
                 layout.tooltip_bar.height,
             ));
@@ -1012,12 +1119,18 @@ mod overlay {
                     );
                 }
                 if let Some(layout) = s.editor.layout(s.local_bounds()) {
+                    let now = super::now_ms();
+                    let (alpha, y_off) =
+                        crate::motion::toolbar_entrance(&s.toolbar_anim, now);
                     paint_toolbar(
                         hdc,
                         &layout,
                         s.editor.hover(),
                         s.editor.error(),
                         s.editor.active_tooltip(),
+                        alpha,
+                        y_off.round() as i32,
+                        crate::motion::hover_blend(&s.hover_anim, now, s.hover_entering),
                     );
                 }
             }
@@ -1105,12 +1218,14 @@ mod pin_window {
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
-        GetMessageW, MoveWindow, PostQuitMessage, RegisterClassW, SetForegroundWindow,
-        SetLayeredWindowAttributes, ShowWindow, TranslateMessage, LWA_ALPHA, MSG, SW_SHOW,
-        WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-        WM_PAINT, WM_RBUTTONDOWN, WNDCLASSW, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-        WS_POPUP,
+        GetMessageW, KillTimer, MoveWindow, PostQuitMessage, RegisterClassW, SetForegroundWindow,
+        SetLayeredWindowAttributes, SetTimer, ShowWindow, TranslateMessage, LWA_ALPHA, MSG,
+        SW_SHOW, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+        WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     };
+
+    const ANIM_TIMER: usize = 1;
 
     fn now_ms() -> u64 {
         std::time::SystemTime::now()
@@ -1139,6 +1254,7 @@ mod pin_window {
                             if s.pin.register_click(now_ms(), c) == PinAction::Close {
                                 close = true;
                             } else {
+                                s.entrance = crate::motion::Anim::done();
                                 s.pin.begin_drag(c);
                             }
                         }
@@ -1215,6 +1331,7 @@ mod pin_window {
                     let mut alpha = None;
                     if let Ok(mut pins) = PINS.lock() {
                         if let Some((_, s)) = pins.iter_mut().find(|(h, _)| *h == hwnd as isize) {
+                            s.entrance = crate::motion::Anim::done();
                             if wparam & 0x0008 != 0 {
                                 // MK_CONTROL: opacity, 0.05 per notch.
                                 s.pin.adjust_opacity(0.05 * notches);
@@ -1231,6 +1348,39 @@ mod pin_window {
                     }
                     if let Some(a) = alpha {
                         SetLayeredWindowAttributes(hwnd, 0, a, LWA_ALPHA);
+                    }
+                    0
+                }
+                WM_TIMER => {
+                    // Entrance: fade + scale 0.96 -> 1 around center,
+                    // then restore resting geometry/opacity exactly.
+                    let now = super::now_ms();
+                    let mut geom = None;
+                    let mut alpha = 255u8;
+                    let mut running = false;
+                    if let Ok(pins) = PINS.lock() {
+                        if let Some((_, s)) = pins.iter().find(|(h, _)| *h == hwnd as isize) {
+                            running = s.entrance.is_running(now);
+                            let (a, scale) =
+                                crate::motion::pin_entrance(&s.entrance, now, s.motion);
+                            alpha = (a * s.pin.opacity * 255.0) as u8;
+                            let (rw, rh) = (s.rest_size.0 as f32, s.rest_size.1 as f32);
+                            let (w, h) = (rw * scale, rh * scale);
+                            geom = Some((
+                                (s.rest_pos.x + (rw - w) / 2.0) as i32,
+                                (s.rest_pos.y + (rh - h) / 2.0) as i32,
+                                w.max(1.0) as i32,
+                                h.max(1.0) as i32,
+                            ));
+                        }
+                    }
+                    if let Some((x, y, w, h)) = geom {
+                        MoveWindow(hwnd, x, y, w, h, 1);
+                    }
+                    SetLayeredWindowAttributes(hwnd, 0, alpha, LWA_ALPHA);
+                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                    if !running {
+                        KillTimer(hwnd, ANIM_TIMER);
                     }
                     0
                 }
@@ -1322,11 +1472,26 @@ mod pin_window {
             if hwnd.is_null() {
                 return Err("pin CreateWindowExW failed".into());
             }
-            SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
-            PINS.lock()
-                .unwrap()
-                .push((hwnd as isize, PinWindowState { image, pin }));
+            let motion = super::motion_mode();
+            let entrance =
+                crate::motion::Anim::new(super::now_ms(), crate::motion::STATE_MS, motion);
+            let (alpha0, _) = crate::motion::pin_entrance(&entrance, super::now_ms(), motion);
+            SetLayeredWindowAttributes(hwnd, 0, (alpha0 * 255.0) as u8, LWA_ALPHA);
+            PINS.lock().unwrap().push((
+                hwnd as isize,
+                PinWindowState {
+                    image,
+                    pin,
+                    motion,
+                    entrance,
+                    rest_pos: pos,
+                    rest_size: (w, h),
+                },
+            ));
             ShowWindow(hwnd, SW_SHOW);
+            if entrance.is_running(super::now_ms()) {
+                SetTimer(hwnd, ANIM_TIMER, 16, None);
+            }
             // Focus so Esc / Ctrl+C work without a first click.
             SetForegroundWindow(hwnd);
             SetFocus(hwnd);

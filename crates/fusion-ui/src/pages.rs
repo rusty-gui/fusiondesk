@@ -55,6 +55,22 @@ const PAGE_CSS: &str = r#"
   --radius-card: var(--radius-window, 12px);
   --radius-control: var(--radius-pin, 8px);
   --focus-ring: 2px solid var(--color-accent, #3b82f6);
+  /* Motion tokens (skin-overridable via fusion-theme CSS vars).
+     Apple-style: spring overshoot, tiered durations, transform +
+     opacity only so the compositor never reflows. */
+  --motion-spring: cubic-bezier(.34,1.56,.64,1);
+  --motion-micro: 120ms;
+  --motion-state: 250ms;
+  --motion-page: 450ms;
+  --motion-press-scale: .96;
+  --motion-stagger: 40ms;
+  --motion-rise: 8px;
+  --glass-blur: 24px;
+  --glass-saturate: 1.8;
+  --glass-shadow: 0 1px 2px rgba(0,0,0,.18), 0 8px 24px rgba(0,0,0,.22),
+                  0 24px 64px rgba(0,0,0,.28);
+  --glass-shadow-lift: 0 2px 4px rgba(0,0,0,.20), 0 14px 36px rgba(0,0,0,.26),
+                       0 32px 80px rgba(0,0,0,.32);
 }
 * { box-sizing: border-box; margin: 0; }
 body {
@@ -64,12 +80,34 @@ body {
   background: var(--color-bg-window, #18181b);
   color: var(--color-text-primary, #f4f4f5);
   padding: var(--space-3);
+  /* Liquid Glass window surface + popup entrance (scale from .96). */
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  animation: fusion-popup var(--motion-page) var(--motion-spring) both;
+  transform-origin: 50% 40%;
+}
+@keyframes fusion-popup {
+  from { opacity: 0; transform: scale(.96) translateY(var(--motion-rise)); }
+  to { opacity: 1; transform: scale(1) translateY(0); }
+}
+@keyframes fusion-rise {
+  from { opacity: 0; transform: translateY(var(--motion-rise)); }
+  to { opacity: 1; transform: translateY(0); }
+}
+/* Staggered fade-rise entrance; JS sets --i per item. */
+.rise {
+  animation: fusion-rise var(--motion-page) var(--motion-spring) both;
+  animation-delay: calc(var(--i, 0) * var(--motion-stagger));
+  will-change: transform, opacity;
 }
 .original {
   background: var(--color-bg-surface, #27272a);
   border: 1px solid var(--color-border, #ffffff1f);
   border-radius: var(--radius-card);
   padding: var(--space-2) var(--space-3);
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  box-shadow: var(--glass-shadow);
   white-space: pre-wrap;
   word-break: break-word;
 }
@@ -81,7 +119,13 @@ body {
   border-radius: var(--radius-card);
   padding: var(--space-2) var(--space-3);
   margin-top: var(--space-2);
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-saturate));
+  box-shadow: var(--glass-shadow);
+  transition: transform var(--motion-state) var(--motion-spring),
+              opacity var(--motion-state) ease;
 }
+.card:hover { transform: translateY(-2px); box-shadow: var(--glass-shadow-lift); }
 .card .head { display: flex; justify-content: space-between; align-items: center;
               gap: var(--space-2); min-height: var(--target-min-height); }
 .card .svc { color: var(--color-accent, #3b82f6); font-size: 12px; font-weight: 600; }
@@ -91,9 +135,56 @@ body {
 .loading { color: var(--color-text-secondary, #a1a1aa);
            padding: var(--space-2) 0; animation: fusion-pulse 1.2s ease-in-out infinite; }
 @keyframes fusion-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.45; } }
+/* Skeleton shimmer while an engine runs: a light band sweeps via
+   transform only (no background-position repaint). */
+.skeleton { display: grid; gap: var(--space-2); padding: var(--space-2) 0; }
+.skeleton .bar { height: 12px; border-radius: 6px; overflow: hidden; position: relative;
+  background: var(--color-bg-elevated, #3f3f46); }
+.skeleton .bar.short { width: 55%; }
+.skeleton .bar::after { content: ""; position: absolute; inset: 0;
+  background: linear-gradient(100deg, transparent 20%,
+    rgba(255,255,255,.18) 50%, transparent 80%);
+  transform: translateX(-100%);
+  animation: fusion-shimmer 1.3s ease-in-out infinite; will-change: transform; }
+@keyframes fusion-shimmer { to { transform: translateX(100%); } }
+/* Sliding segmented pill (settings): indicator glides with spring. */
+.segmented { position: relative; display: inline-flex; padding: 3px; gap: 0;
+  background: var(--color-bg-surface, #27272a);
+  border: 1px solid var(--color-border, #ffffff1f);
+  border-radius: 999px; box-shadow: var(--glass-shadow); }
+.segmented .pill { position: absolute; top: 3px; bottom: 3px; left: 3px;
+  width: calc((100% - 6px) / var(--n, 3)); border-radius: 999px;
+  background: var(--color-accent, #3b82f6);
+  transform: translateX(calc(var(--sel, 0) * 100%));
+  transition: transform var(--motion-state) var(--motion-spring);
+  will-change: transform; }
+.segmented button { position: relative; z-index: 1; flex: 1; border: none;
+  background: transparent; border-radius: 999px; white-space: nowrap; }
+.segmented button[aria-pressed="true"] { color: #fff; }
+.segmented button:hover:not(:disabled) { transform: none; border-color: transparent; }
+.segmented button:active:not(:disabled) { transform: scale(var(--motion-press-scale)); }
+/* Reduced / off: user setting (data-motion) and OS preference both
+   collapse motion to short fades or nothing. */
 @media (prefers-reduced-motion: reduce) {
-  .loading { animation: none; }
-  button, select, input { transition: none; }
+  *, *::before, *::after {
+    animation-duration: 1ms !important; animation-delay: 0ms !important;
+    transition-duration: 1ms !important;
+  }
+  .skeleton .bar::after { animation: none; }
+}
+html[data-motion="reduced"] *, html[data-motion="reduced"] *::before,
+html[data-motion="reduced"] *::after {
+  animation-duration: 80ms !important; animation-delay: 0ms !important;
+  transition-duration: 80ms !important;
+}
+html[data-motion="reduced"] body, html[data-motion="reduced"] .rise {
+  animation-name: fusion-fade;
+}
+html[data-motion="reduced"] .skeleton .bar::after { animation: none; }
+@keyframes fusion-fade { from { opacity: 0; } to { opacity: 1; } }
+html[data-motion="off"] *, html[data-motion="off"] *::before,
+html[data-motion="off"] *::after {
+  animation: none !important; transition: none !important;
 }
 button {
   background: var(--color-bg-elevated, #3f3f46);
@@ -104,10 +195,16 @@ button {
   padding: var(--space-1) var(--space-3);
   cursor: pointer;
   font-size: 12px;
-  transition: border-color 120ms ease, background 120ms ease, opacity 120ms ease;
+  box-shadow: 0 1px 2px rgba(0,0,0,.16), 0 4px 14px rgba(0,0,0,.14);
+  transition: transform var(--motion-micro) var(--motion-spring),
+              opacity var(--motion-micro) ease;
+  will-change: transform;
 }
-button:hover:not(:disabled) { border-color: var(--color-accent, #3b82f6); }
-button:active:not(:disabled) { background: var(--color-bg-surface, #27272a); }
+button:hover:not(:disabled) { border-color: var(--color-accent, #3b82f6);
+  transform: translateY(-1px); box-shadow: var(--glass-shadow-lift); }
+/* Press squash: shrink to --motion-press-scale, spring back overshoot. */
+button:active:not(:disabled) { background: var(--color-bg-surface, #27272a);
+  transform: scale(var(--motion-press-scale)); }
 button:disabled { opacity: 0.55; cursor: not-allowed; }
 button:focus-visible, select:focus-visible, input:focus-visible {
   outline: var(--focus-ring);
@@ -126,9 +223,13 @@ select, input {
   min-height: var(--target-min-height);
   padding: var(--space-1) var(--space-2);
 }
+select, input { transition: transform var(--motion-micro) var(--motion-spring),
+  opacity var(--motion-micro) ease; }
 select:hover:not(:disabled), input:hover:not(:disabled) {
   border-color: var(--color-accent, #3b82f6);
 }
+input[type=checkbox] { transition: transform var(--motion-micro) var(--motion-spring); }
+input[type=checkbox]:active { transform: scale(var(--motion-press-scale)); }
 select:disabled, input:disabled { opacity: 0.55; cursor: not-allowed; }
 input[type=checkbox] { width: 18px; height: 18px; min-height: 18px; padding: 0;
                        accent-color: var(--color-accent, #3b82f6); cursor: pointer; }
@@ -136,13 +237,30 @@ input[type=checkbox] { width: 18px; height: 18px; min-height: 18px; padding: 0;
           min-height: 18px; margin-top: var(--space-2); }
 "#;
 
-fn html_page(title: &str, body: &str, script: &str) -> String {
-    html_page_with_css(title, "", body, script)
+/// Validate a user motion setting for the `data-motion` attribute;
+/// anything unknown falls back to full motion.
+pub fn motion_attr(motion: &str) -> &'static str {
+    match motion {
+        "reduced" => "reduced",
+        "off" => "off",
+        _ => "full",
+    }
 }
 
-fn html_page_with_css(title: &str, extra_css: &str, body: &str, script: &str) -> String {
+fn html_page(title: &str, motion: &str, body: &str, script: &str) -> String {
+    html_page_with_css(title, motion, "", body, script)
+}
+
+fn html_page_with_css(
+    title: &str,
+    motion: &str,
+    extra_css: &str,
+    body: &str,
+    script: &str,
+) -> String {
+    let motion = motion_attr(motion);
     format!(
-        "<!DOCTYPE html><html><head><meta charset=\"utf-8\">\
+        "<!DOCTYPE html><html data-motion=\"{motion}\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
          <title>{title}</title><style>{PAGE_CSS}{extra_css}</style></head>\
          <body>{body}<script>{script}</script></body></html>"
@@ -183,7 +301,7 @@ function postAck(msg, cb) {
 /// engines still running and an ack-gated retry on failed cards
 /// (`{cmd:'translate_retry', instance, ack_id}`; core re-runs that
 /// engine and re-renders the page with fresh state).
-pub fn translate_page(state: &TranslatePageState) -> String {
+pub fn translate_page(state: &TranslatePageState, motion: &str) -> String {
     let state_json = serde_json::to_string(state).unwrap_or_else(|_| "{}".into());
     // `</script>` can never appear inside a JSON string we emit safely:
     // escape `<` so user text cannot break out of the script block.
@@ -200,20 +318,54 @@ function el(tag, cls, text) {{
   return e;
 }}
 var root = document.getElementById('root');
-root.appendChild(el('div', 'original', state.original));
+var motionOff = document.documentElement.getAttribute('data-motion') !== 'full'
+  || (window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches);
+function rise(node, i) {{
+  node.className += ' rise';
+  node.style.setProperty('--i', String(i));
+  return node;
+}}
+function skeleton() {{
+  var box = el('div', 'skeleton');
+  box.setAttribute('aria-label', '翻译中');
+  box.appendChild(el('div', 'bar'));
+  box.appendChild(el('div', 'bar'));
+  box.appendChild(el('div', 'bar short'));
+  return box;
+}}
+function countUp(node, target) {{
+  // Rolling number for elapsed ms; instant when motion is reduced/off.
+  if (motionOff || !window.requestAnimationFrame || target <= 0) {{
+    node.textContent = target + ' ms';
+    return;
+  }}
+  var start = null;
+  function frame(ts) {{
+    if (start === null) start = ts;
+    var t = Math.min(1, (ts - start) / 450);
+    node.textContent = Math.round(target * (1 - Math.pow(1 - t, 3))) + ' ms';
+    if (t < 1) requestAnimationFrame(frame);
+  }}
+  requestAnimationFrame(frame);
+}}
+root.appendChild(rise(el('div', 'original', state.original), 0));
 root.appendChild(el('div', 'langs', state.from + ' → ' + state.to));
 if (!state.cards || state.cards.length === 0) {{
-  var ph = el('div', 'card');
+  var ph = rise(el('div', 'card'), 1);
+  ph.appendChild(skeleton());
   ph.appendChild(el('div', 'loading', '翻译中…'));
   root.appendChild(ph);
 }}
-(state.cards || []).forEach(function(card) {{
-  var c = el('div', 'card');
+(state.cards || []).forEach(function(card, idx) {{
+  var c = rise(el('div', 'card'), idx + 1);
   var head = el('div', 'head');
   head.appendChild(el('span', 'svc', card.instance));
-  head.appendChild(el('span', 'ms', card.loading ? '…' : card.elapsed_ms + ' ms'));
+  var msNode = el('span', 'ms', card.loading ? '…' : '0 ms');
+  head.appendChild(msNode);
+  if (!card.loading) countUp(msNode, card.elapsed_ms);
   c.appendChild(head);
   if (card.loading) {{
+    c.appendChild(skeleton());
     c.appendChild(el('div', 'loading', '翻译中…'));
     var pendingActions = el('div', 'actions');
     var pendingCopy = el('button', null, '复制');
@@ -269,14 +421,14 @@ if (!state.cards || state.cards.length === 0) {{
 }});
 "#
     );
-    html_page("FusionDesk 翻译", "<div id=\"root\"></div>", &script)
+    html_page("FusionDesk 翻译", motion, "<div id=\"root\"></div>", &script)
 }
 
 /// Settings skeleton: feature toggles + UI memory mode. Changes are
 /// ack-gated (see module docs): the control disables while pending
 /// and rolls back to its previous value if the core does not confirm,
 /// so the page never shows a setting the core did not persist.
-pub fn settings_page(ui_mode: &str, features: &[(String, bool)]) -> String {
+pub fn settings_page(ui_mode: &str, motion_mode: &str, features: &[(String, bool)]) -> String {
     let features_json = serde_json::to_string(
         &features
             .iter()
@@ -290,12 +442,15 @@ pub fn settings_page(ui_mode: &str, features: &[(String, bool)]) -> String {
     let ui_mode_json = serde_json::to_string(ui_mode)
         .unwrap_or_else(|_| "\"balanced\"".into())
         .replace('<', "\\u003c");
+    let motion_json = serde_json::to_string(motion_attr(motion_mode))
+        .unwrap_or_else(|_| "\"full\"".into());
     let ack_js = ACK_JS;
     let script = format!(
         r#"
 {ack_js}
 var features = {features_json};
 var uiMode = {ui_mode_json};
+var motionMode = {motion_json};
 var root = document.getElementById('root');
 var status = document.createElement('div');
 status.className = 'status';
@@ -303,40 +458,90 @@ status.setAttribute('aria-live', 'polite');
 function showError(error) {{
   status.textContent = error ? '保存失败：' + error : '';
 }}
-var modeLabel = document.createElement('label');
-modeLabel.textContent = 'UI 内存模式';
-var mode = document.createElement('select');
-['strict','balanced','warm'].forEach(function(m) {{
-  var o = document.createElement('option');
-  o.value = m; o.textContent = m;
-  if (m === uiMode) o.selected = true;
-  mode.appendChild(o);
-}});
-var confirmedMode = (['strict','balanced','warm'].indexOf(uiMode) >= 0)
-  ? uiMode : 'balanced';
-mode.value = confirmedMode;
-mode.onchange = function() {{
-  var previous = confirmedMode;
-  var next = mode.value;
-  mode.disabled = true;
-  showError(null);
-  postAck({{cmd:'ui_mode', mode: next}}, function(ok, error) {{
-    mode.disabled = false;
-    if (ok) {{
-      confirmedMode = next;
-    }} else {{
-      mode.value = previous;
-      showError(error || 'core did not confirm');
-    }}
+var riseIdx = 0;
+function rise(node) {{
+  node.className += ' rise';
+  node.style.setProperty('--i', String(riseIdx++));
+  return node;
+}}
+// Sliding segmented pill: the indicator glides (spring transform)
+// to the chosen option; ack-gated like every settings control, so a
+// failed save glides it back instead of faking success.
+function segmented(labelText, options, confirmed, onPick) {{
+  var wrap = document.createElement('label');
+  wrap.textContent = labelText;
+  var seg = document.createElement('div');
+  seg.className = 'segmented';
+  seg.setAttribute('role', 'group');
+  seg.setAttribute('aria-label', labelText);
+  seg.style.setProperty('--n', String(options.length));
+  var pill = document.createElement('div');
+  pill.className = 'pill';
+  seg.appendChild(pill);
+  var buttons = [];
+  function paint(sel) {{
+    seg.style.setProperty('--sel', String(sel));
+    buttons.forEach(function(b, i) {{
+      b.setAttribute('aria-pressed', i === sel ? 'true' : 'false');
+    }});
+  }}
+  options.forEach(function(opt, i) {{
+    var b = document.createElement('button');
+    b.type = 'button';
+    b.textContent = opt.label;
+    b.onclick = function() {{
+      if (i === confirmed.index) return;
+      var previous = confirmed.index;
+      paint(i);
+      buttons.forEach(function(x) {{ x.disabled = true; }});
+      showError(null);
+      onPick(opt.value, function(ok, error) {{
+        buttons.forEach(function(x) {{ x.disabled = false; }});
+        if (ok) {{
+          confirmed.index = i;
+        }} else {{
+          paint(previous);
+          showError(error || 'core did not confirm');
+        }}
+      }});
+    }};
+    buttons.push(b);
+    seg.appendChild(b);
   }});
-}};
-modeLabel.appendChild(mode);
-root.appendChild(modeLabel);
+  paint(confirmed.index);
+  wrap.appendChild(seg);
+  root.appendChild(rise(wrap));
+  return seg;
+}}
+var modeOptions = ['strict','balanced','warm'].map(function(m) {{
+  return {{ value: m, label: m }};
+}});
+var modeIndex = ['strict','balanced','warm'].indexOf(uiMode);
+segmented('UI 内存模式', modeOptions,
+  {{ index: modeIndex >= 0 ? modeIndex : 1 }},
+  function(next, done) {{
+    postAck({{cmd:'ui_mode', mode: next}}, done);
+  }});
+var motionOptions = [
+  {{ value: 'full', label: '全开' }},
+  {{ value: 'reduced', label: '减弱' }},
+  {{ value: 'off', label: '关' }}
+];
+var motionIndex = ['full','reduced','off'].indexOf(motionMode);
+segmented('动效', motionOptions,
+  {{ index: motionIndex >= 0 ? motionIndex : 0 }},
+  function(next, done) {{
+    postAck({{cmd:'motion_mode', mode: next}}, function(ok, error) {{
+      if (ok) document.documentElement.setAttribute('data-motion', next);
+      done(ok, error);
+    }});
+  }});
 var h = document.createElement('h2');
 h.textContent = '功能开关';
 root.appendChild(h);
 features.forEach(function(f) {{
   var label = document.createElement('label');
+  rise(label);
   label.textContent = f.id;
   var box = document.createElement('input');
   box.type = 'checkbox';
@@ -363,7 +568,7 @@ features.forEach(function(f) {{
 root.appendChild(status);
 "#
     );
-    html_page("FusionDesk 设置", "<div id=\"root\"></div>", &script)
+    html_page("FusionDesk 设置", motion_mode, "<div id=\"root\"></div>", &script)
 }
 
 const SKIN_EDITOR_CSS: &str = r#"
@@ -378,8 +583,9 @@ const SKIN_EDITOR_CSS: &str = r#"
   background: var(--color-bg-window, #18181be6);
   border: 1px solid var(--color-border, #ffffff1f);
   border-radius: var(--radius-card); padding: var(--space-2) var(--space-3);
-  backdrop-filter: blur(var(--blur-radius, 24px));
-  -webkit-backdrop-filter: blur(var(--blur-radius, 24px));
+  backdrop-filter: blur(var(--glass-blur, 24px)) saturate(var(--glass-saturate, 1.8));
+  -webkit-backdrop-filter: blur(var(--glass-blur, 24px)) saturate(var(--glass-saturate, 1.8));
+  box-shadow: var(--glass-shadow);
 }
 .pv-toolbar {
   display: flex; gap: var(--space-2); align-items: center;
@@ -398,9 +604,11 @@ const SKIN_EDITOR_CSS: &str = r#"
   background: var(--color-bg-surface, #27272a);
   border: 1px solid var(--color-border, #ffffff1f);
   border-radius: var(--radius-card); padding: var(--space-2) var(--space-3); margin-top: var(--space-2);
-  backdrop-filter: blur(var(--blur-radius, 24px));
-  -webkit-backdrop-filter: blur(var(--blur-radius, 24px));
-}
+  backdrop-filter: blur(var(--glass-blur, 24px)) saturate(var(--glass-saturate, 1.8));
+  -webkit-backdrop-filter: blur(var(--glass-blur, 24px)) saturate(var(--glass-saturate, 1.8));
+  box-shadow: var(--glass-shadow);
+  transition: transform var(--motion-state) var(--motion-spring), opacity var(--motion-state) ease; }
+.pv-card:hover { transform: translateY(-2px); box-shadow: var(--glass-shadow-lift); }
 .pv-card .head { display: flex; justify-content: space-between; align-items: center; }
 .pv-svc { color: var(--color-accent, #3b82f6); font-size: 12px; font-weight: 600; }
 .pv-ms { color: var(--color-text-muted, #71717a); font-size: 11px; }
@@ -479,6 +687,22 @@ function normalize(raw) {
   num('pin_corner_radius', 'pinCornerRadius', 8, 0, 32);
   num('blur_radius', 'blurRadius', 24, 0, 64);
   if (typeof t.material.mode !== 'string') t.material.mode = 'acrylic';
+  if (!t.motion || typeof t.motion !== 'object') t.motion = {};
+  function mnum(field, def, min, max) {
+    var v = t.motion[field];
+    if (typeof v !== 'number' || isNaN(v)) v = def;
+    t.motion[field] = Math.min(max, Math.max(min, v));
+  }
+  mnum('micro_ms', 120, 0, 1000);
+  mnum('state_ms', 250, 0, 2000);
+  mnum('page_ms', 450, 0, 3000);
+  mnum('stagger_ms', 40, 0, 500);
+  mnum('press_scale', 0.96, 0.8, 1);
+  mnum('glass_blur_px', 24, 0, 64);
+  mnum('glass_saturate', 1.8, 0, 4);
+  if (!Array.isArray(t.motion.spring) || t.motion.spring.length !== 4)
+    t.motion.spring = [0.34, 1.56, 0.64, 1];
+  t.motion.reduced_motion = !!t.motion.reduced_motion;
   return t;
 }
 var initial = normalize(initialTokens);
@@ -544,6 +768,10 @@ function applyPreview() {
   preview.style.setProperty('--radius-window', tokens.material.corner_radius + 'px');
   preview.style.setProperty('--radius-pin', tokens.material.pin_corner_radius + 'px');
   preview.style.setProperty('--blur-radius', tokens.material.blur_radius + 'px');
+  preview.style.setProperty('--glass-blur', tokens.motion.glass_blur_px + 'px');
+  preview.style.setProperty('--glass-saturate', String(tokens.motion.glass_saturate));
+  preview.style.setProperty('--motion-state', tokens.motion.state_ms + 'ms');
+  preview.style.setProperty('--motion-press-scale', String(tokens.motion.press_scale));
   updateContrast();
 }
 
@@ -645,6 +873,50 @@ function syncSliders() {
   });
 }
 
+root.appendChild(el('h2', null, '动效'));
+var motionSliders = {};
+[
+  ['micro_ms', '微交互 ms', 0, 400, 10, 'ms'],
+  ['state_ms', '状态 ms', 0, 600, 10, 'ms'],
+  ['page_ms', '弹窗 ms', 0, 900, 10, 'ms'],
+  ['stagger_ms', '入场间隔 ms', 0, 200, 5, 'ms'],
+  ['glass_blur_px', '毛玻璃模糊', 0, 64, 1, 'px']
+].forEach(function(spec) {
+  var field = spec[0];
+  var row = el('div', 'slider-row rise');
+  row.appendChild(el('span', 'name', spec[1]));
+  var range = document.createElement('input');
+  range.type = 'range';
+  range.min = String(spec[2]); range.max = String(spec[3]);
+  range.step = String(spec[4]);
+  range.value = String(tokens.motion[field]);
+  range.setAttribute('aria-label', spec[1]);
+  var val = el('span', 'slider-val', tokens.motion[field] + spec[5]);
+  range.oninput = function() {
+    tokens.motion[field] = parseInt(range.value, 10);
+    val.textContent = range.value + spec[5];
+    applyPreview();
+  };
+  motionSliders[field] = { range: range, val: val, unit: spec[5] };
+  row.appendChild(range); row.appendChild(val);
+  root.appendChild(row);
+});
+var reducedRow = el('label', 'rise');
+reducedRow.textContent = '皮肤默认减弱动效';
+var reducedBox = document.createElement('input');
+reducedBox.type = 'checkbox';
+reducedBox.checked = tokens.motion.reduced_motion;
+reducedBox.onchange = function() { tokens.motion.reduced_motion = reducedBox.checked; };
+reducedRow.appendChild(reducedBox);
+root.appendChild(reducedRow);
+function syncMotion() {
+  Object.keys(motionSliders).forEach(function(field) {
+    motionSliders[field].range.value = String(tokens.motion[field]);
+    motionSliders[field].val.textContent = tokens.motion[field] + motionSliders[field].unit;
+  });
+  reducedBox.checked = tokens.motion.reduced_motion;
+}
+
 root.appendChild(el('h2', null, '皮肤信息'));
 var manifestInputs = {};
 [
@@ -692,6 +964,7 @@ resetBtn.onclick = function() {
   tokens = clone(initial);
   renderPalette();
   syncSliders();
+  syncMotion();
   applyPreview();
   status.textContent = '已重置为初始值';
 };
@@ -712,7 +985,7 @@ applyPreview();
 /// `tokens_json` is the current skin's tokens as JSON (the
 /// `ThemeTokens` serde shape); invalid JSON falls back to defaults
 /// instead of breaking the settings page.
-pub fn skin_editor_page(tokens_json: &str) -> String {
+pub fn skin_editor_page(tokens_json: &str, motion: &str) -> String {
     let parsed: serde_json::Value =
         serde_json::from_str(tokens_json).unwrap_or_else(|_| serde_json::json!({}));
     // Same script-breakout guard as the translate page, plus the two
@@ -725,6 +998,7 @@ pub fn skin_editor_page(tokens_json: &str) -> String {
     let script = SKIN_EDITOR_SCRIPT.replace("__TOKENS_JSON__", &embedded);
     html_page_with_css(
         "FusionDesk 皮肤编辑器",
+        motion,
         SKIN_EDITOR_CSS,
         "<div id=\"root\"></div>",
         &script,
@@ -750,7 +1024,7 @@ mod tests {
                 loading: false,
             }],
         };
-        let html = translate_page(&state);
+        let html = translate_page(&state, "full");
         // Only the page's own script tags exist.
         assert_eq!(html.matches("</script>").count(), 1);
         assert!(html.contains("google@default"));
@@ -762,6 +1036,7 @@ mod tests {
     fn settings_page_lists_features() {
         let html = settings_page(
             "balanced",
+            "full",
             &[("capture.basic".into(), true), ("ocr.local".into(), false)],
         );
         assert!(html.contains("capture.basic"));
@@ -788,7 +1063,7 @@ mod tests {
             to: "zh-CN".into(),
             cards: vec![card(true, false)],
         };
-        let html = translate_page(&state);
+        let html = translate_page(&state, "full");
         // Pending state first, success only inside the ack callback.
         assert!(html.contains("window.__fusionAck"), "{html}");
         assert!(html.contains("ack_id"));
@@ -808,14 +1083,14 @@ mod tests {
             to: "zh-CN".into(),
             cards: vec![card(false, true), card(false, false)],
         };
-        let html = translate_page(&state);
+        let html = translate_page(&state, "full");
         assert!(html.contains("翻译中…"));
         assert!(html.contains("pendingCopy.disabled = true"));
         assert!(html.contains("translate_retry"));
         assert!(html.contains("重试中…"));
         // No cards yet: whole-page loading placeholder, not a blank.
         let empty = TranslatePageState { cards: Vec::new(), ..state };
-        assert!(translate_page(&empty).contains("翻译中…"));
+        assert!(translate_page(&empty, "full").contains("翻译中…"));
         // Old card JSON without `loading` still parses.
         let parsed: TranslateCard = serde_json::from_str(
             r#"{"instance":"g@d","ok":true,"text":"x","error":null,"elapsed_ms":1}"#,
@@ -826,18 +1101,18 @@ mod tests {
 
     #[test]
     fn settings_toggles_roll_back_without_ack() {
-        let html = settings_page("warm", &[("ocr.local".into(), false)]);
+        let html = settings_page("warm", "reduced", &[("ocr.local".into(), false)]);
         assert!(html.contains("window.__fusionAck"));
         assert!(html.contains("box.disabled = true"));
         assert!(html.contains("box.checked = previous"), "toggle rollback");
-        assert!(html.contains("mode.value = previous"), "ui_mode rollback");
+        assert!(html.contains("paint(previous)"), "pill rollback");
         assert!(html.contains("保存失败"));
         assert!(!html.contains("innerHTML"));
     }
 
     #[test]
     fn settings_ui_mode_is_json_escaped() {
-        let html = settings_page("';alert(1);//</script><script>alert(2)", &[]);
+        let html = settings_page("';alert(1);//</script><script>alert(2)", "full", &[]);
         assert_eq!(html.matches("</script>").count(), 1);
         // Embedded as a JSON string (double-quoted, `<` escaped), never
         // interpolated into a single-quoted JS literal.
@@ -847,7 +1122,7 @@ mod tests {
 
     #[test]
     fn design_tokens_viewport_and_focus_states() {
-        let html = settings_page("balanced", &[]);
+        let html = settings_page("balanced", "off", &[]);
         // High-DPI viewport.
         assert!(html.contains(
             "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
@@ -864,9 +1139,54 @@ mod tests {
     }
 
     #[test]
+    fn apple_motion_css_and_modes() {
+        let state = TranslatePageState {
+            original: "hello".into(),
+            from: "en".into(),
+            to: "zh-CN".into(),
+            cards: vec![card(false, true), card(true, false)],
+        };
+        let html = translate_page(&state, "full");
+        assert!(html.contains("data-motion=\"full\""));
+        // Spring + tiers + press squash + glass, transform/opacity only.
+        assert!(html.contains("cubic-bezier(.34,1.56,.64,1)"));
+        assert!(html.contains("--motion-micro: 120ms"));
+        assert!(html.contains("--motion-page: 450ms"));
+        assert!(html.contains("scale(var(--motion-press-scale))"));
+        assert!(html.contains("saturate(var(--glass-saturate))"));
+        assert!(html.contains("will-change: transform"));
+        // Stagger, skeleton shimmer, rolling number, popup scale.
+        assert!(html.contains("animation-delay: calc(var(--i, 0) * var(--motion-stagger))"));
+        assert!(html.contains("fusion-shimmer"));
+        assert!(html.contains("skeleton()"));
+        assert!(html.contains("countUp(msNode, card.elapsed_ms)"));
+        assert!(html.contains("fusion-popup"));
+        assert!(html.contains("prefers-reduced-motion"));
+        // Reduced/off collapse via data-motion; unknown falls back.
+        assert!(translate_page(&state, "reduced").contains("data-motion=\"reduced\""));
+        assert!(translate_page(&state, "off").contains("data-motion=\"off\""));
+        assert!(translate_page(&state, "wild").contains("data-motion=\"full\""));
+        assert_eq!(motion_attr("reduced"), "reduced");
+    }
+
+    #[test]
+    fn settings_motion_pill_ack_gated() {
+        let html = settings_page("balanced", "reduced", &[]);
+        assert!(html.contains("data-motion=\"reduced\""));
+        assert!(html.contains("segmented"));
+        assert!(html.contains("全开") && html.contains("减弱") && html.contains("关"));
+        assert!(html.contains("cmd:'motion_mode'"));
+        assert!(html.contains("cmd:'ui_mode'"));
+        // Pill glides via spring transform; failure glides back.
+        assert!(html.contains("translateX(calc(var(--sel, 0) * 100%))"));
+        assert!(html.contains("paint(previous)"));
+        assert!(!html.contains("innerHTML"));
+    }
+
+    #[test]
     fn skin_editor_has_palette_sliders_preview_and_export() {
         let tokens = serde_json::to_string(&fusion_theme::default_dark()).unwrap();
-        let html = skin_editor_page(&tokens);
+        let html = skin_editor_page(&tokens, "full");
         // Current tokens embedded; one color picker + hex field per
         // palette entry is built from them in JS.
         assert!(html.contains("#3B82F6"));
@@ -897,11 +1217,11 @@ mod tests {
     #[test]
     fn skin_editor_escapes_script_breakout_and_bad_json() {
         let html =
-            skin_editor_page(r##"{"palette":{"accent":"</script><script>alert(1)</script>"}}"##);
+            skin_editor_page(r##"{"palette":{"accent":"</script><script>alert(1)</script>"}}"##, "full");
         assert_eq!(html.matches("</script>").count(), 1);
         assert!(html.contains("\\u003c/script>"));
         // Invalid JSON falls back to defaults instead of panicking.
-        let html = skin_editor_page("not json {");
+        let html = skin_editor_page("not json {", "full");
         assert!(html.contains("export_skin"));
         assert!(html.contains("KNOWN_PALETTE"));
     }
