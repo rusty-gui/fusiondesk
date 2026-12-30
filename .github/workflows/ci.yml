@@ -28,12 +28,17 @@ jobs:
         run: |
           BIN=target/release/fusion-core
           [ -f "$BIN.exe" ] && BIN="$BIN.exe"
+          export FUSIONDESK_CONFIG="$PWD/ci-features.json"
           "$BIN" &
           PID=$!
           sleep 2
           curl -sf http://127.0.0.1:60828/health
           echo
-          curl -sf http://127.0.0.1:60828/feature/list | head -c 400
+          TOKEN=$(cat rpc-token)
+          curl -sf -H "X-FusionDesk-Token: $TOKEN" http://127.0.0.1:60828/feature/list | head -c 400
+          echo
+          # unauthenticated request must be rejected
+          if curl -sf http://127.0.0.1:60828/feature/list >/dev/null; then echo "auth bypass!"; exit 1; fi
           echo
           printf '{"cmd":"services"}\n{"cmd":"shutdown"}\n' | "$BIN" --role=plugin
           echo
