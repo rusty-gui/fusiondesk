@@ -50,7 +50,7 @@ impl ToolbarAction {
             ToolbarAction::Copy => "复制 (C)",
             ToolbarAction::Save => "保存 (S)",
             ToolbarAction::Annotate => "标注",
-            ToolbarAction::Translate => "在线翻译",
+            ToolbarAction::Translate => "翻译",
             ToolbarAction::Cancel => "取消 (Esc)",
         }
     }
@@ -450,7 +450,7 @@ mod tests {
                 "复制 (C)",
                 "保存 (S)",
                 "标注",
-                "在线翻译",
+                "翻译",
                 "取消 (Esc)"
             ]
         );

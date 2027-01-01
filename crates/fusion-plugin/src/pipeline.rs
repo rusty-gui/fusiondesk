@@ -362,6 +362,7 @@ pub fn render_overlay(frame: &FrameBuffer, lines: &[TranslatedLine]) -> FrameBuf
             text: line.translated.clone(),
             color,
             size: rect.height.max(7) as u32,
+            face: "Auto".into(),
         });
     }
     doc.rasterize(&mut out);

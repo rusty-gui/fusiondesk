@@ -28,7 +28,7 @@ pub const PLUGIN_CALL_DEADLINE: Duration = Duration::from_secs(15);
 const FETCH_CAP_BYTES: usize = 1 << 20;
 
 #[derive(Debug, Clone, Deserialize)]
-pub struct extManifest {
+pub struct PotextManifest {
     pub id: String,
     #[serde(default)]
     pub display: String,
@@ -42,7 +42,7 @@ pub struct PluginEngine {
     runtime: Runtime,
     context: Context,
     deadline_ms: Arc<AtomicU64>,
-    pub manifest: Option<extManifest>,
+    pub manifest: Option<PotextManifest>,
 }
 
 fn now_ms() -> u64 {
@@ -53,7 +53,7 @@ fn now_ms() -> u64 {
 }
 
 const PRELUDE: &str = r#"
-// local RPCibility shim: plugins call
+// Compatibility shim: plugins call
 // `await utils.tauriFetch(url, {method, headers, body})` and read `.data`.
 var utils = {
   tauriFetch: async function (url, options) {
@@ -194,7 +194,7 @@ impl PluginEngine {
     }
 
     /// Load a `.potext` package (zip with info.json + main.js).
-    pub fn load_potext(&mut self, bytes: &[u8]) -> Result<extManifest, String> {
+    pub fn load_potext(&mut self, bytes: &[u8]) -> Result<PotextManifest, String> {
         if bytes.len() > 8 << 20 {
             return Err("potext archive exceeds 8 MiB".into());
         }
@@ -224,8 +224,8 @@ impl PluginEngine {
         if main_js.is_empty() {
             return Err("potext: no main.js/index.js in package".into());
         }
-        let manifest: extManifest = if manifest_json.is_empty() {
-            extManifest {
+        let manifest: PotextManifest = if manifest_json.is_empty() {
+            PotextManifest {
                 id: "unknown".into(),
                 display: String::new(),
                 version: String::new(),

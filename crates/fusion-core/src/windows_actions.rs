@@ -42,6 +42,28 @@ pub fn configure() {
             .unwrap_or(d)
     };
     let _ = windows::OPTIONS.set(windows::CaptureOptions {
+        last_dir: super::config_path().with_file_name("last-save-dir.txt"),
+        ratio: p["ratio"] == true,
+        dim: match p["emphasis"].as_str() {
+            Some("仅边框") => 0,
+            Some("轻度变暗") => 55,
+            Some("深度变暗") => 165,
+            _ => 105,
+        },
+        text_size: p["annotationSize"]
+            .as_str()
+            .and_then(|s| s.parse::<i32>().ok())
+            .unwrap_or(36)
+            .clamp(12, 96),
+        text_face: p["annotationFont"]
+            .as_str()
+            .filter(|s| s.len() < 64)
+            .unwrap_or("Auto")
+            .into(),
+        library: p["library"]
+            .as_str()
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_absolute()),
         folder: p["folder"]
             .as_str()
             .map(std::path::PathBuf::from)
@@ -101,7 +123,9 @@ pub fn capture(args: &[String]) -> Result<(), String> {
         std::sync::atomic::Ordering::Relaxed,
     );
     if args.iter().any(|a| a == "--clipboard-pin") {
-        return desktop::pin(desktop::clipboard_frame(true)?);
+        let frame = desktop::clipboard_frame(true)?;
+        windows::archive(&frame, "Pasted");
+        return desktop::pin(frame);
     }
     if let Some(source) = args.iter().find_map(|a| a.strip_prefix("--preview=")) {
         return desktop::live_preview(source.parse().map_err(|_| "Bad preview source")?);
@@ -271,6 +295,9 @@ mod tests {
 
 struct Words(fusion_ocr::select::WordSelection);
 impl windows::PinText for Words {
+    fn extend(&mut self, right: bool) -> bool {
+        self.0.extend(right)
+    }
     fn down(&mut self, x: i32, y: i32) {
         self.0.pointer_down(x, y);
     }
@@ -299,12 +326,42 @@ fn read_pin(f: &fusion_capture::FrameBuffer) -> Result<Box<dyn windows::PinText>
     FeatureManager::from_config(&cfg)
         .ensure_ready("pin.ocr_select")
         .map_err(|e| e.to_string())?;
-    let lines = fusion_ocr::windows_ocr::recognize(f, "")?;
-    let mut words = fusion_ocr::select::WordSelection::from_lines(&lines);
+    let mut lines = match fusion_ocr::windows_ocr::recognize(f, "zh") {
+        Ok(lines) => lines,
+        Err(_) => fusion_ocr::windows_ocr::recognize(f, "")?,
+    };
+    // Use English casing only for spatially matching words with identical letters.
+    if lines
+        .iter()
+        .any(|l| l.text.chars().any(|c| c.is_ascii_alphabetic()))
+    {
+        if let Ok(english) = fusion_ocr::windows_ocr::recognize(f, "en") {
+            let mut alternatives = std::collections::HashMap::<String, Vec<_>>::new();
+            for word in english.into_iter().flat_map(|l| l.words) {
+                alternatives
+                    .entry(word.text.to_ascii_lowercase())
+                    .or_default()
+                    .push(word);
+            }
+            for word in lines.iter_mut().flat_map(|l| l.words.iter_mut()) {
+                if let Some(matches) = alternatives.get(&word.text.to_ascii_lowercase()) {
+                    if let Some(other) = matches.iter().find(|other| {
+                        let a = word.rect;
+                        let b = other.rect;
+                        (a.x - b.x).abs() < a.width.max(4) / 2
+                            && (a.y - b.y).abs() < a.height.max(4) / 2
+                    }) {
+                        word.text.clone_from(&other.text);
+                    }
+                }
+            }
+        }
+    }
+    let words = fusion_ocr::select::WordSelection::from_lines(&lines).on_image(f);
     if words.word_count() == 0 {
         return Err("No text".into());
     }
-    words.select_all();
+
     Ok(Box::new(Words(words)))
 }
 
@@ -430,14 +487,20 @@ pub fn scroll() -> Result<(), String> {
             }
             0x78 => {
                 drop(keys);
-                let dir = windows::save_dir()?;
-                std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
                 let stamp = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_millis();
-                let path = dir.join(format!("Scroll-{stamp}.png"));
-                s.save_png(&path)?;
+                let Some(path) = windows::choose_save_path(
+                    std::ptr::null_mut(),
+                    &format!("Scroll-{stamp}"),
+                    true,
+                )?
+                else {
+                    return Ok(());
+                };
+                s.save_png_confirmed(&path)?;
+                windows::remember_dir(&path);
                 message(
                     &format!("Saved {} frames to {}", s.frames_accepted(), path.display()),
                     false,
@@ -631,14 +694,18 @@ fn request_lines(lines: &[String], target: &str) -> Result<Vec<String>, String> 
     if joined.len() <= 1400 || lines.len() == 1 {
         let resp = super::rpc_call(
             "/translate",
-            Some(json!({"text":joined,"from":"auto","to":target,"instance":"google@default"})),
+            Some(json!({"text":joined,"from":"auto","to":target})),
         )
         .map_err(|_| "翻译服务不可用，请检查网络与翻译设置")?;
         let data: Value =
             serde_json::from_str(resp.split_once("\r\n\r\n").ok_or("翻译响应无效")?.1)
                 .map_err(|e| e.to_string())?;
-        let result = data["outcomes"][0]["text"]
-            .as_str()
+        let result = data["outcomes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|o| o["text"].as_str())
+            .find(|t| !t.trim().is_empty())
             .filter(|s| !s.trim().is_empty())
             .ok_or("未收到译文，原图已保留")?;
         if lines.len() == 1 {

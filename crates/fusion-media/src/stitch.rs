@@ -810,6 +810,12 @@ impl StitchSession {
     /// Encode one scanline at a time, including spilled tiles. Only a complete
     /// file is published and an existing destination is never overwritten.
     pub fn save_png(&self, path: &std::path::Path) -> Result<(), String> {
+        self.write_png(path, false)
+    }
+    pub fn save_png_confirmed(&self, path: &std::path::Path) -> Result<(), String> {
+        self.write_png(path, true)
+    }
+    fn write_png(&self, path: &std::path::Path, overwrite: bool) -> Result<(), String> {
         use std::io::Write;
         let frame = self
             .prev
@@ -856,7 +862,11 @@ impl StitchSession {
             stream.finish().map_err(|e| e.to_string())?;
             writer.finish().map_err(|e| e.to_string())?;
         }
-        file.persist_noclobber(path).map_err(|e| e.to_string())?;
+        if overwrite {
+            file.persist(path).map_err(|e| e.to_string())?;
+        } else {
+            file.persist_noclobber(path).map_err(|e| e.to_string())?;
+        }
         Ok(())
     }
 

@@ -190,7 +190,7 @@ pub mod win_native {
         ("pin.static", "Pin clipboard"),
         ("pin.live_window", "Live preview of active window"),
         ("ocr.local", "Recognize screen text"),
-        ("translate.screenshot", "Translate screen text (online)"),
+        ("translate.screenshot", "Translate screen text"),
         ("record.screen", "Record desktop (silent MP4)"),
         ("privacy.auto_mosaic", "Mask sensitive text and pin"),
         ("skin", "Skin editor"),

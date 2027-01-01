@@ -350,9 +350,13 @@ struct OverlayState {
     region_only: bool,
     allow_pin: bool,
     allow_markup: bool,
+    face: String,
+    text_size: i32,
     draft: Option<(Point, Vec<u16>)>,
     tool: u8,
     marks: crate::AnnotationDoc,
+    locked: bool,
+    resize: Option<(Rect, Point, i32, i32)>,
     stroke: Vec<Point>,
     preview: Option<FrameBuffer>,
 }
@@ -361,7 +365,7 @@ struct OverlayState {
 fn toolbar_anchor_is_local_even_when_the_desktop_origin_is_negative() {
     let mut editor = EditorState::new();
     editor.begin_editing(Rect::new(50, 40, 160, 100));
-    let overlay = OverlayState {
+    let mut overlay = OverlayState {
         captured: CapturedFrame {
             frame: FrameBuffer::new(4096, 768),
             origin: Point { x: -1440, y: -240 },
@@ -373,9 +377,13 @@ fn toolbar_anchor_is_local_even_when_the_desktop_origin_is_negative() {
         region_only: false,
         allow_pin: true,
         allow_markup: true,
+        face: prefs().text_face.clone(),
+        text_size: prefs().text_size,
         draft: None,
         tool: 0,
         marks: crate::AnnotationDoc::new(),
+        locked: false,
+        resize: None,
         stroke: Vec::new(),
         preview: None,
     };
@@ -394,8 +402,95 @@ fn toolbar_anchor_is_local_even_when_the_desktop_origin_is_negative() {
         }),
         Some(ToolbarAction::Pin)
     );
+    overlay.resize = Some((Rect::new(50, 40, 160, 100), Point { x: 53, y: 43 }, -1, -1));
+    assert!(!overlay.resize_to(Point { x: 53, y: 43 }));
+    overlay.locked = true;
+    assert!(overlay.resize_to(Point { x: -27, y: 43 }));
+    assert_eq!(
+        overlay.editor.selection(),
+        Some(Rect::new(-30, -10, 240, 150))
+    );
+    overlay.locked = false;
+    assert!(overlay.resize_to(Point { x: -57, y: -47 }));
+    assert_eq!(
+        overlay.editor.selection(),
+        Some(Rect::new(-60, -50, 270, 190))
+    );
+    overlay.resize_to(Point { x: 500, y: 500 });
+    assert_eq!(overlay.editor.selection(), Some(Rect::new(209, 139, 1, 1)));
 }
 impl OverlayState {
+    fn handle(&self, p: Point) -> Option<(i32, i32)> {
+        if let Some((_, _, dx, dy)) = self.resize {
+            return Some((dx, dy));
+        }
+        let r = self.editor.selection()?;
+        if p.x < r.x - 7 || p.x > r.right() + 7 || p.y < r.y - 7 || p.y > r.bottom() + 7 {
+            return None;
+        }
+        let side = |v: i32, a: i32, b: i32| {
+            if (v - a).abs() <= 7 && (v - a).abs() <= (v - b).abs() {
+                -1
+            } else if (v - b).abs() <= 7 {
+                1
+            } else {
+                0
+            }
+        };
+        let d = (side(p.x, r.x, r.right()), side(p.y, r.y, r.bottom()));
+        (d != (0, 0)).then_some(d)
+    }
+    // Apply displacement from the original grab, including the final release.
+    fn resize_to(&mut self, p: Point) -> bool {
+        let Some((r, grab, dx, dy)) = self.resize else {
+            return false;
+        };
+        let o = self.captured.origin;
+        let b = self.local_bounds();
+        let axis = |lo: i32, hi: i32, d: i32, delta: i32, min: i32, max: i32| match d {
+            -1 => ((lo + delta).clamp(min, hi - 1), hi),
+            1 => (lo, (hi + delta).clamp(lo + 1, max)),
+            _ => (lo, hi),
+        };
+        let (x, end) = axis(r.x, r.right(), dx, p.x - grab.x, o.x, o.x + b.width);
+        let (y, bot) = axis(r.y, r.bottom(), dy, p.y - grab.y, o.y, o.y + b.height);
+        let next = if self.locked {
+            let available = |lo: i32, hi: i32, d: i32, min: i32, max: i32| match d {
+                -1 => hi - min,
+                1 => max - lo,
+                _ => (lo + hi - 2 * min).min(2 * max - lo - hi),
+            };
+            let mw = available(r.x, r.right(), dx, o.x, o.x + b.width);
+            let mh = available(r.y, r.bottom(), dy, o.y, o.y + b.height);
+            let sx = (end - x) as f64 / r.width as f64;
+            let sy = (bot - y) as f64 / r.height as f64;
+            let factor = if dx == 0 || (dy != 0 && (sy - 1.).abs() > (sx - 1.).abs()) {
+                sy
+            } else {
+                sx
+            };
+            let scale = factor
+                .min(mw as f64 / r.width as f64)
+                .min(mh as f64 / r.height as f64);
+            let w = ((r.width as f64 * scale).round() as i32).max(1);
+            let h = ((r.height as f64 * scale).round() as i32).max(1);
+            let at = |lo: i32, hi: i32, d: i32, len: i32| match d {
+                -1 => hi - len,
+                1 => lo,
+                _ => lo + (hi - lo - len) / 2,
+            };
+            Rect::new(at(r.x, r.right(), dx, w), at(r.y, r.bottom(), dy, h), w, h)
+        } else {
+            Rect::new(x, y, end - x, bot - y)
+        };
+        if self.editor.selection() == Some(next) {
+            return false;
+        }
+        self.editor.begin_editing(next);
+        self.refresh();
+        true
+    }
+
     /// Overlay-local bounds (origin at 0,0; the window sits at the
     /// virtual-screen origin, which may be negative).
     fn local_bounds(&self) -> Rect {
@@ -473,13 +568,12 @@ impl OverlayState {
                         text,
                         color,
                         size,
+                        face,
                     } = item
                     {
                         let region =
                             Rect::new(pos.x, pos.y, (rect.width - pos.x).max(1), *size as i32);
-                        if crate::windows::draw_text_system_font(&mut frame, region, text, *color)
-                            .is_err()
-                        {
+                        if draw_face(&mut frame, region, text, *color, face).is_err() {
                             item.rasterize(&mut frame);
                         }
                     } else {
@@ -497,8 +591,9 @@ impl OverlayState {
             if !text.trim().is_empty() && self.marks.items().len() < 256 {
                 self.marks.add(crate::AnnotationItem::Text {
                     pos,
+                    face: resolve_face(&self.face, &text).to_owned(),
                     text,
-                    size: 26,
+                    size: self.text_size as u32,
                     color: crate::Color::RED,
                 });
                 self.refresh();
@@ -559,6 +654,7 @@ static OVERLAY: Mutex<Option<OverlayState>> = Mutex::new(None);
 
 /// Adapter supplied by the executable to avoid a capture → OCR dependency cycle.
 pub trait PinText: Send {
+    fn extend(&mut self, right: bool) -> bool;
     fn down(&mut self, x: i32, y: i32);
     fn drag(&mut self, x: i32, y: i32);
     fn up(&mut self);
@@ -667,9 +763,13 @@ fn select_frame(
         region_only,
         allow_pin,
         allow_markup,
+        face: prefs().text_face.clone(),
+        text_size: prefs().text_size,
         draft: None,
         tool: 0,
         marks: crate::AnnotationDoc::new(),
+        locked: false,
+        resize: None,
         stroke: Vec::new(),
         preview: None,
     });
@@ -683,6 +783,9 @@ fn select_frame(
         OverlayOutcome::Pin(rect) => {
             let mut s = state.ok_or("Missing capture state")?;
             let frame = s.preview.take().unwrap_or_else(|| s.crop(rect));
+            if !s.region_only {
+                archive(&frame, "Pinned");
+            }
             Ok(Some((rect, frame)))
         }
         OverlayOutcome::Completed | OverlayOutcome::Cancelled => Ok(None),
@@ -699,6 +802,12 @@ pub struct CaptureOptions {
     pub shadows: bool,
     pub active: u32,
     pub idle: u32,
+    pub last_dir: std::path::PathBuf,
+    pub dim: u8,
+    pub ratio: bool,
+    pub text_size: i32,
+    pub text_face: String,
+    pub library: Option<std::path::PathBuf>,
     pub folder: Option<std::path::PathBuf>,
     pub radius: i32,
 }
@@ -712,9 +821,80 @@ fn prefs() -> &'static CaptureOptions {
         shadows: true,
         active: 0xff7a20,
         idle: 0,
+        last_dir: Default::default(),
+        dim: 105,
+        ratio: false,
+        text_size: 36,
+        text_face: "Auto".into(),
+        library: None,
         folder: None,
         radius: 8,
     })
+}
+fn category_dir(root: &std::path::Path, category: &str) -> std::io::Result<std::path::PathBuf> {
+    use std::os::windows::fs::MetadataExt;
+    let mut dir = root.to_owned();
+    for name in ["FusionDesk Library", category] {
+        dir.push(name);
+        std::fs::create_dir_all(&dir)?;
+        if dir.symlink_metadata()?.file_attributes() & 0x400 != 0 {
+            return Err(std::io::Error::other("Redirected folder"));
+        }
+    }
+    Ok(dir)
+}
+pub fn archive(frame: &FrameBuffer, category: &str) {
+    use std::io::Write;
+    let Some(root) = &prefs().library else { return };
+    let write = || -> std::io::Result<()> {
+        let dir = category_dir(root, category)?;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = dir.join(format!("FD-{stamp:020}.bmp"));
+        std::fs::File::create_new(path)?.write_all(&frame.to_bmp_bytes())
+    };
+    if let Err(e) = write() {
+        eprintln!("Library: {e}")
+    }
+}
+pub fn cleanup_library(root: &std::path::Path, days: u64) {
+    if !(1..=36500).contains(&days) || !root.is_absolute() || !root.is_dir() {
+        return;
+    }
+    for category in ["Pinned", "Pasted", "Copied", "Saved"] {
+        let Ok(dir) = category_dir(root, category) else {
+            continue;
+        };
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            let name = e.file_name();
+            let Some(id) = name
+                .to_str()
+                .and_then(|n| n.strip_prefix("FD-"))
+                .and_then(|n| n.strip_suffix(".bmp"))
+            else {
+                continue;
+            };
+            if id.len() != 20
+                || !id.bytes().all(|b| b.is_ascii_digit())
+                || !e.file_type().is_ok_and(|t| t.is_file())
+            {
+                continue;
+            }
+            if e.metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age.as_secs() >= days * 86400)
+            {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
 }
 pub fn save_dir() -> Result<std::path::PathBuf, String> {
     if let Some(folder) = &prefs().folder {
@@ -752,17 +932,79 @@ pub fn pictures_dir() -> Result<std::path::PathBuf, String> {
 /// collisions get a `_1`, `_2`, ... suffix instead of overwriting.
 /// Returns the path written (for logging); errors are user-facing
 /// strings for the toolbar error strip.
-pub fn save_to_pictures(frame: &FrameBuffer) -> Result<std::path::PathBuf, String> {
-    use windows_sys::Win32::Foundation::SYSTEMTIME;
-    use windows_sys::Win32::System::SystemInformation::GetLocalTime;
-    if frame.is_empty() {
-        return Err("保存失败：选区为空".into());
+pub fn choose_save_path(
+    owner: windows_sys::Win32::Foundation::HWND,
+    stem: &str,
+    png_only: bool,
+) -> Result<Option<std::path::PathBuf>, String> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::UI::Controls::Dialogs::*;
+    let dir = std::fs::read_to_string(&prefs().last_dir)
+        .ok()
+        .map(std::path::PathBuf::from)
+        .filter(|d| d.is_absolute() && d.is_dir())
+        .unwrap_or(save_dir()?);
+    if !dir.is_dir() {
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     }
-    let dir = save_dir()?;
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| format!("保存失败：无法创建目录 {}（{e}）", dir.display()))?;
-    let mut now: SYSTEMTIME = unsafe { std::mem::zeroed() };
-    unsafe { GetLocalTime(&mut now) };
+    let init: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+    let mut file = vec![0u16; 32768];
+    for (d, c) in file.iter_mut().zip(stem.encode_utf16()) {
+        *d = c;
+    }
+    let filter = wide(if png_only {
+        "PNG (*.png)\0*.png\0"
+    } else {
+        "PNG (*.png)\0*.png\0BMP (*.bmp)\0*.bmp\0"
+    });
+    let ext = wide("png");
+    unsafe {
+        let mut ofn: OPENFILENAMEW = std::mem::zeroed();
+        ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+        ofn.hwndOwner = owner;
+        ofn.lpstrFilter = filter.as_ptr();
+        ofn.nFilterIndex = 1;
+        ofn.lpstrFile = file.as_mut_ptr();
+        ofn.nMaxFile = file.len() as u32;
+        ofn.lpstrInitialDir = init.as_ptr();
+        ofn.lpstrDefExt = ext.as_ptr();
+        ofn.Flags = OFN_EXPLORER
+            | OFN_OVERWRITEPROMPT
+            | OFN_PATHMUSTEXIST
+            | OFN_NOCHANGEDIR
+            | OFN_HIDEREADONLY;
+        if GetSaveFileNameW(&mut ofn) == 0 {
+            let code = CommDlgExtendedError();
+            return if code == 0 {
+                Ok(None)
+            } else {
+                Err(format!("保存对话框错误 {code}"))
+            };
+        }
+    }
+    let n = file.iter().position(|&c| c == 0).unwrap_or(file.len());
+    let path = std::path::PathBuf::from(std::ffi::OsString::from_wide(&file[..n]));
+    let ext = path
+        .extension()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    if ext != "png" && (png_only || ext != "bmp") {
+        return Err("请选择支持的图片格式".into());
+    }
+    Ok(Some(path))
+}
+pub fn remember_dir(path: &std::path::Path) {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::write(&prefs().last_dir, dir.to_string_lossy().as_bytes());
+    }
+}
+fn save_to_pictures(
+    owner: windows_sys::Win32::Foundation::HWND,
+    frame: &FrameBuffer,
+) -> Result<Option<std::path::PathBuf>, String> {
+    let mut now = unsafe { std::mem::zeroed() };
+    unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut now) };
     let base = crate::toolbar::bmp_file_name(
         now.wYear,
         now.wMonth,
@@ -771,17 +1013,39 @@ pub fn save_to_pictures(frame: &FrameBuffer) -> Result<std::path::PathBuf, Strin
         now.wMinute,
         now.wSecond,
     );
-    let stem = base.trim_end_matches(".bmp");
-    let mut path = dir.join(&base);
-    for n in 1..1000 {
-        if !path.exists() {
-            break;
+    let Some(path) = choose_save_path(owner, base.trim_end_matches(".bmp"), false)? else {
+        return Ok(None);
+    };
+    let bytes = if path
+        .extension()
+        .unwrap_or_default()
+        .eq_ignore_ascii_case("bmp")
+    {
+        frame.to_bmp_bytes()
+    } else {
+        let mut bytes = Vec::new();
+        let mut encoder = png::Encoder::new(&mut bytes, frame.width, frame.height);
+        encoder.set_color(png::ColorType::Rgb);
+        let mut rgb = Vec::with_capacity(frame.width as usize * frame.height as usize * 3);
+        for row in frame
+            .pixels
+            .chunks_exact(frame.stride)
+            .take(frame.height as usize)
+        {
+            for p in row[..frame.width as usize * 4].chunks_exact(4) {
+                rgb.extend_from_slice(&[p[2], p[1], p[0]])
+            }
         }
-        path = dir.join(format!("{stem}_{n}.bmp"));
-    }
-    std::fs::write(&path, frame.to_bmp_bytes())
-        .map_err(|e| format!("保存失败：无法写入 {}（{e}）", path.display()))?;
-    Ok(path)
+        {
+            let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
+            writer.write_image_data(&rgb).map_err(|e| e.to_string())?;
+            writer.finish().map_err(|e| e.to_string())?;
+        }
+        bytes
+    };
+    std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+    remember_dir(&path);
+    Ok(Some(path))
 }
 
 mod overlay {
@@ -907,10 +1171,21 @@ mod overlay {
                 let result = if action == ToolbarAction::Copy {
                     copy_to_clipboard(&crop).map(|()| None)
                 } else {
-                    save_to_pictures(&crop).map(Some)
+                    match save_to_pictures(hwnd, &crop) {
+                        Ok(None) => return,
+                        other => other,
+                    }
                 };
                 match result {
                     Ok(saved_path) => {
+                        super::archive(
+                            &crop,
+                            if saved_path.is_some() {
+                                "Saved"
+                            } else {
+                                "Copied"
+                            },
+                        );
                         if let Some(path) = saved_path {
                             eprintln!("fusion-capture: saved {}", path.display());
                         }
@@ -968,6 +1243,50 @@ mod overlay {
                         wide(name).as_ptr(),
                     );
                 }
+                const FACES: [&str; 6] = [
+                    "Auto",
+                    "Microsoft YaHei",
+                    "Times New Roman",
+                    "Segoe UI",
+                    "SimSun",
+                    "Consolas",
+                ];
+                const SIZES: [i32; 9] = [16, 20, 24, 28, 32, 36, 42, 48, 64];
+                let fonts = CreatePopupMenu();
+                let sizes = CreatePopupMenu();
+                if let Some(s) = OVERLAY.lock().unwrap().as_ref() {
+                    for (i, face) in FACES.iter().enumerate() {
+                        AppendMenuW(
+                            fonts,
+                            if s.face == *face {
+                                MF_CHECKED
+                            } else {
+                                MF_STRING
+                            },
+                            100 + i,
+                            wide(if i == 0 {
+                                "自动 · 微软雅黑 / Times New Roman"
+                            } else {
+                                face
+                            })
+                            .as_ptr(),
+                        );
+                    }
+                    for (i, size) in SIZES.iter().enumerate() {
+                        AppendMenuW(
+                            sizes,
+                            if s.text_size == *size {
+                                MF_CHECKED
+                            } else {
+                                MF_STRING
+                            },
+                            200 + i,
+                            wide(&format!("{size} px")).as_ptr(),
+                        );
+                    }
+                }
+                AppendMenuW(menu, MF_POPUP, fonts as usize, wide("文字字体").as_ptr());
+                AppendMenuW(menu, MF_POPUP, sizes as usize, wide("文字大小").as_ptr());
                 let p = cursor_screen();
                 let id = TrackPopupMenu(
                     menu,
@@ -982,6 +1301,14 @@ mod overlay {
                 if let Some(s) = OVERLAY.lock().unwrap().as_mut() {
                     if s.allow_markup {
                         match id {
+                            100..=105 => {
+                                s.face = FACES[id as usize - 100].into();
+                                s.tool = 6;
+                            }
+                            200..=208 => {
+                                s.text_size = SIZES[id as usize - 200];
+                                s.tool = 6;
+                            }
                             1..=7 => s.tool = (id - 1) as u8,
                             8 => {
                                 s.marks.undo();
@@ -1000,10 +1327,134 @@ mod overlay {
         }
     }
 
+    // A child EDIT keeps Windows text selection, paste and IME composition.
+    const OPEN_INPUT: u32 = 0x8059;
+    thread_local! {static INPUT:std::cell::Cell<(isize,isize)>=const{std::cell::Cell::new((0,0))};}
+    unsafe fn open_input(hwnd: HWND) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        let spec = OVERLAY.lock().unwrap().as_ref().and_then(|s| {
+            let pos = s.draft.as_ref()?.0;
+            let r = s.editor.selection()?;
+            let at = Point {
+                x: r.x + pos.x,
+                y: r.y + pos.y,
+            };
+            let area = s.to_local(monitor(at));
+            let q = to_local(at, s.captured.origin);
+            let w = 460.min(area.width);
+            let h = s.text_size + 22;
+            let y = if q.y + s.text_size + h + 6 <= area.bottom() {
+                q.y + s.text_size + 6
+            } else {
+                (q.y - h - 4).max(area.y)
+            };
+            Some((
+                q.x.clamp(area.x, area.right() - w),
+                y,
+                w,
+                h,
+                s.text_size,
+                s.face.clone(),
+            ))
+        });
+        let Some((x, y, w, h, size, face)) = spec else {
+            return;
+        };
+        let edit = CreateWindowExW(
+            WS_EX_CLIENTEDGE,
+            wide("EDIT").as_ptr(),
+            std::ptr::null(),
+            WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL as u32,
+            x,
+            y,
+            w,
+            h,
+            hwnd,
+            std::ptr::null_mut(),
+            GetModuleHandleW(std::ptr::null()),
+            std::ptr::null(),
+        );
+        if edit.is_null() {
+            return;
+        }
+        let font = CreateFontW(
+            -size,
+            0,
+            0,
+            0,
+            400,
+            0,
+            0,
+            0,
+            1,
+            0,
+            0,
+            5,
+            0,
+            wide(if face == "Auto" {
+                "Microsoft YaHei"
+            } else {
+                &face
+            })
+            .as_ptr(),
+        );
+        SendMessageW(edit, WM_SETFONT, font as usize, 1);
+        SendMessageW(edit, 0xc5, 256, 0);
+        INPUT.set((edit as isize, font as isize));
+        SetFocus(edit);
+    }
+    unsafe fn finish_input(hwnd: HWND, cancel: bool) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        let (edit, font) = INPUT.replace((0, 0));
+        if edit == 0 {
+            return;
+        }
+        let mut text = vec![0u16; 257];
+        let n = GetWindowTextW(edit as HWND, text.as_mut_ptr(), 257);
+        text.truncate(n.max(0) as usize);
+        DestroyWindow(edit as HWND);
+        if font != 0 {
+            DeleteObject(font as _);
+        }
+        SetFocus(hwnd);
+        if let Some(s) = OVERLAY.lock().unwrap().as_mut() {
+            if cancel {
+                s.draft = None;
+            } else if let Some((_, buf)) = s.draft.as_mut() {
+                *buf = text;
+                s.commit_text();
+            }
+        }
+        InvalidateRect(hwnd, std::ptr::null(), 0);
+    }
+    unsafe fn set_pointer(hit: Option<(i32, i32)>) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::*;
+        let id = match hit {
+            Some((0, _)) => IDC_SIZENS,
+            Some((_, 0)) => IDC_SIZEWE,
+            Some((x, y)) if x == y => IDC_SIZENWSE,
+            Some(_) => IDC_SIZENESW,
+            None => IDC_CROSS,
+        };
+        SetCursor(LoadCursorW(std::ptr::null_mut(), id));
+    }
     extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         unsafe {
             match msg {
+                windows_sys::Win32::UI::WindowsAndMessaging::WM_SETCURSOR => {
+                    let hit = OVERLAY
+                        .try_lock()
+                        .ok()
+                        .and_then(|g| g.as_ref().and_then(|s| s.handle(cursor_screen())));
+                    set_pointer(hit);
+                    1
+                }
+                OPEN_INPUT => {
+                    open_input(hwnd);
+                    0
+                }
                 WM_LBUTTONDOWN => {
+                    finish_input(hwnd, false);
                     let p = event_point(hwnd, lparam);
                     let mut action = None;
                     let mut clear_previous = false;
@@ -1015,6 +1466,17 @@ mod overlay {
                             if s.editor.is_editing() {
                                 let layout = s.layout();
                                 let local = to_local(p, s.captured.origin);
+                                if let Some(r) = s.editor.selection() {
+                                    if let Some((dx, dy)) = s.handle(p).filter(|_| {
+                                        !layout.as_ref().is_some_and(|l| l.bar.contains(local))
+                                    }) {
+                                        s.locked=super::prefs().ratio ^ (windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState(16)<0);
+                                        s.resize = Some((r, p, dx, dy));
+                                        set_pointer(Some((dx, dy)));
+                                        SetCapture(hwnd);
+                                        return 0;
+                                    }
+                                }
                                 match layout.as_ref().and_then(|l| s.editor.click(l, local)) {
                                     Some(a) => action = Some(a),
                                     None => {
@@ -1036,11 +1498,13 @@ mod overlay {
                                                     s.draft = Some((
                                                         Point {
                                                             x: p.x - r.x,
-                                                            y: (p.y - r.y)
-                                                                .min((r.height - 26).max(0)),
+                                                            y: (p.y - r.y).min(
+                                                                (r.height - s.text_size).max(0),
+                                                            ),
                                                         },
                                                         Vec::new(),
                                                     ));
+                                                    windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW(hwnd,OPEN_INPUT,0,0);
                                                 }
                                                 InvalidateRect(hwnd, std::ptr::null(), 0);
                                                 return 0;
@@ -1112,7 +1576,9 @@ mod overlay {
                                     repaint = true;
                                 }
                             }
-                            if !s.stroke.is_empty() {
+                            if s.resize.is_some() {
+                                repaint = s.resize_to(p);
+                            } else if !s.stroke.is_empty() {
                                 s.draw_point(p);
                                 repaint = true;
                             } else if s.selection.is_dragging() {
@@ -1123,6 +1589,9 @@ mod overlay {
                                     s.captured.frame.height as i32,
                                 );
                                 let before = s.selection.rect();
+                                if before.is_none_or(|v| v.is_empty()) {
+                                    repaint = true;
+                                }
                                 s.selection.mouse_move(p, bounds);
                                 for rect in [before, s.selection.rect()].into_iter().flatten() {
                                     let r = s.to_local(rect);
@@ -1176,6 +1645,13 @@ mod overlay {
                                 s.captured.frame.width as i32,
                                 s.captured.frame.height as i32,
                             );
+                            if s.resize.is_some() {
+                                if s.resize_to(p) {
+                                    InvalidateRect(hwnd, std::ptr::null(), 0);
+                                }
+                                s.resize = None;
+                                return 0;
+                            }
                             // Selection finished -> editing phase with
                             // toolbar. No immediate pin any more. A
                             // plain click (no area) stays selecting.
@@ -1328,6 +1804,10 @@ mod overlay {
                     0
                 }
                 WM_DESTROY => {
+                    let (_, font) = INPUT.replace((0, 0));
+                    if font != 0 {
+                        DeleteObject(font as _);
+                    }
                     PostQuitMessage(0);
                     0
                 }
@@ -1638,7 +2118,7 @@ mod overlay {
         let h = v.size + 16;
         if v.hints {
             let msg = if s.editor.is_editing() {
-                "P 贴图    C 复制    S 保存    ↑↓←→ 微调    Esc 取消"
+                "P 贴图   C 复制   S 另存为   Shift 拖动切换比例   Esc 取消"
             } else if s.region_only {
                 "拖动框选    松开确认    Esc 取消"
             } else if v.mag {
@@ -1764,6 +2244,48 @@ mod overlay {
                 };
                 if let Some(rect) = rect {
                     let local = s.to_local(rect);
+                    let alpha = super::prefs().dim;
+                    if alpha != 0 {
+                        use windows_sys::Win32::Graphics::Gdi::*;
+                        let black = CreateCompatibleDC(hdc);
+                        if !black.is_null() {
+                            let swatch = CreateCompatibleBitmap(hdc, 1, 1);
+                            let prev = SelectObject(black, swatch);
+                            SetPixel(black, 0, 0, 0);
+                            let state = SaveDC(hdc);
+                            if state != 0 {
+                                ExcludeClipRect(
+                                    hdc,
+                                    local.x,
+                                    local.y,
+                                    local.right(),
+                                    local.bottom(),
+                                );
+                                GdiAlphaBlend(
+                                    hdc,
+                                    r.left,
+                                    r.top,
+                                    w,
+                                    h,
+                                    black,
+                                    0,
+                                    0,
+                                    1,
+                                    1,
+                                    BLENDFUNCTION {
+                                        BlendOp: 0,
+                                        BlendFlags: 0,
+                                        SourceConstantAlpha: alpha,
+                                        AlphaFormat: 0,
+                                    },
+                                );
+                                RestoreDC(hdc, state);
+                            }
+                            SelectObject(black, prev);
+                            DeleteObject(swatch);
+                            DeleteDC(black);
+                        }
+                    }
                     if let Some(img) = &s.preview {
                         info.bmiHeader.biWidth = local.width;
                         info.bmiHeader.biHeight = -local.height;
@@ -1805,7 +2327,7 @@ mod overlay {
                             local.x + pos.x,
                             local.y + pos.y,
                             local.width - pos.x,
-                            (local.height - pos.y).min(26),
+                            (local.height - pos.y).min(s.text_size),
                         ));
                         SetTextColor(hdc, 0x002222e8);
                         SetBkMode(hdc, TRANSPARENT as i32);
@@ -1834,6 +2356,36 @@ mod overlay {
                         LineTo(hdc, local.x, local.y);
                         SelectObject(hdc, old_pen);
                         DeleteObject(pen);
+                    }
+                    if s.editor.is_editing() {
+                        use windows_sys::Win32::Graphics::Gdi::{CreateSolidBrush, Ellipse};
+                        let brush = CreateSolidBrush(super::colors().border);
+                        let pen = CreatePen(PS_SOLID, 1, 0xffffff);
+                        if !brush.is_null() && !pen.is_null() {
+                            let prev = SelectObject(hdc, brush);
+                            let prev_pen = SelectObject(hdc, pen);
+                            for i in 0..=2 {
+                                for j in 0..=2 {
+                                    if (i == 1 && j == 1)
+                                        || (i == 1 && local.width < 24)
+                                        || (j == 1 && local.height < 24)
+                                    {
+                                        continue;
+                                    }
+                                    let x = local.x + i * local.width / 2;
+                                    let y = local.y + j * local.height / 2;
+                                    Ellipse(hdc, x - 4, y - 4, x + 5, y + 5);
+                                }
+                            }
+                            SelectObject(hdc, prev);
+                            SelectObject(hdc, prev_pen);
+                        }
+                        if !brush.is_null() {
+                            DeleteObject(brush);
+                        }
+                        if !pen.is_null() {
+                            DeleteObject(pen);
+                        }
                     }
                     let label = format!(
                         "{},{}    {}  {}",
@@ -1896,7 +2448,7 @@ mod overlay {
                 WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
                 class_name.as_ptr(),
                 class_name.as_ptr(),
-                WS_POPUP,
+                WS_POPUP | windows_sys::Win32::UI::WindowsAndMessaging::WS_CLIPCHILDREN,
                 bounds.x,
                 bounds.y,
                 bounds.width,
@@ -1909,6 +2461,15 @@ mod overlay {
             if hwnd.is_null() {
                 return Err("overlay CreateWindowExW failed".into());
             }
+            // Only the child EDIT composes text. Pinyin must not consume S/P/C on the canvas.
+            #[link(name = "imm32")]
+            extern "system" {
+                fn ImmAssociateContext(
+                    window: HWND,
+                    context: *mut std::ffi::c_void,
+                ) -> *mut std::ffi::c_void;
+            }
+            ImmAssociateContext(hwnd, std::ptr::null_mut());
             ShowWindow(hwnd, SW_SHOW);
             // Keyboard shortcuts (P/C/S/Esc/Enter) need focus; the
             // overlay is topmost but that alone does not grant it.
@@ -1926,6 +2487,15 @@ mod overlay {
                 }
                 if ret == 0 {
                     break; // WM_QUIT: an outcome was recorded (or cancel)
+                }
+                let child = INPUT.get().0;
+                if child != 0
+                    && msg.hwnd as isize == child
+                    && msg.message == WM_KEYDOWN
+                    && matches!(msg.wParam, 13 | 27)
+                {
+                    finish_input(hwnd, msg.wParam == 27);
+                    continue;
                 }
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
@@ -2051,6 +2621,8 @@ pub(crate) mod pin_window {
     }
     // Keep the clipboard and GDI work outside the pin list lock.
     unsafe fn pin_command(hwnd: HWND, cmd: i32) {
+        let automatic = cmd == 7;
+        let cmd = if automatic { 1 } else { cmd };
         let handle = hwnd as isize;
         let mut pins = PINS.lock().unwrap();
         let Some((_, s)) = pins.iter_mut().find(|(h, _)| *h == handle) else {
@@ -2072,7 +2644,9 @@ pub(crate) mod pin_window {
         if cmd == 5 {
             if let Some(orig) = s.original.take() {
                 s.image = orig;
-                s.words = None
+                s.words = None;
+                drop(pins);
+                pin_command(hwnd, 7);
             }
             InvalidateRect(hwnd, std::ptr::null(), 0);
             return;
@@ -2110,7 +2684,10 @@ pub(crate) mod pin_window {
                     .get()
                     .ok_or_else(|| "请在设置中启用截图翻译".to_string())
                     .and_then(|f| f(&source, dest))
-                    .map(|f| (None, Some(f)))
+                    .map(|f| {
+                        let text = super::PIN_READER.get().and_then(|read| read(&f).ok());
+                        (text, Some(f))
+                    })
             };
             let mut pins = PINS.lock().unwrap();
             let Some((_, s)) = pins
@@ -2129,6 +2706,7 @@ pub(crate) mod pin_window {
                     }
                     None
                 }
+                Err(_) if automatic => None,
                 Err(e) => Some(e),
             };
             drop(pins);
@@ -2178,7 +2756,7 @@ pub(crate) mod pin_window {
                 !busy,
             ),
             (6, "复制选中文字    Ctrl+C", selected),
-            (2, "整图在线翻译 · 中英互译", !busy),
+            (2, "整图翻译 · 中英互译", !busy),
             (3, "翻译为英文    English", !busy),
             (4, "翻译为简体中文", !busy),
             (5, "还原原图", translated && !busy),
@@ -2293,6 +2871,12 @@ pub(crate) mod pin_window {
             .unwrap_or(0)
     }
 
+    // Client positions are from the queued mouse event. The global cursor may
+    // already be several characters ahead when a frame is expensive to paint.
+    fn text_point(lp: LPARAM, scale: f32) -> (i32, i32) {
+        let image = |v: i32| ((v - EDGE) as f32 / scale).floor() as i32;
+        (image(lp as i16 as i32), image((lp >> 16) as i16 as i32))
+    }
     fn cursor() -> FPoint {
         let mut pt: POINT = unsafe { std::mem::zeroed() };
         unsafe { GetCursorPos(&mut pt) };
@@ -2317,15 +2901,17 @@ pub(crate) mod pin_window {
                     let mut close = false;
                     if let Ok(mut pins) = PINS.lock() {
                         if let Some((_, s)) = pins.iter_mut().find(|(h, _)| *h == hwnd as isize) {
-                            if let Some(words) = s.words.as_mut().filter(|_| GetKeyState(0x12) >= 0)
-                            {
-                                words.down(
-                                    ((c.x - s.pin.pos.x) / s.pin.scale) as i32,
-                                    ((c.y - s.pin.pos.y) / s.pin.scale) as i32,
-                                );
-                                InvalidateRect(hwnd, std::ptr::null(), 0);
-                            } else if s.pin.register_click(now_ms(), c) == PinAction::Close {
+                            if s.pin.register_click(now_ms(), c) == PinAction::Close {
                                 close = true;
+                            } else if let Some(words) =
+                                s.words.as_mut().filter(|_| GetKeyState(0x12) >= 0)
+                            {
+                                let (x, y) = text_point(lparam, s.pin.scale);
+                                words.down(x, y);
+                                InvalidateRect(hwnd, std::ptr::null(), 0);
+                                if words.selected().is_empty() {
+                                    s.pin.begin_drag(c);
+                                }
                             } else {
                                 s.pin.begin_drag(c);
                             }
@@ -2358,8 +2944,8 @@ pub(crate) mod pin_window {
                             .find(|(h, _)| *h == hwnd as isize)
                             .map(|(_, s)| s.image.clone());
                         if let Some(img) = img {
-                            let msg = match super::save_to_pictures(&img) {
-                                Ok(path) => path.display().to_string(),
+                            let msg = match super::save_to_pictures(hwnd, &img) {
+                                Ok(_) => return 0,
                                 Err(e) => e,
                             };
                             windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(
@@ -2379,6 +2965,13 @@ pub(crate) mod pin_window {
                             .iter_mut()
                             .find(|(h, _)| *h == hwnd as isize)
                         {
+                            if matches!(wparam, 37 | 39)
+                                && GetKeyState(16) < 0
+                                && s.words.as_mut().is_some_and(|w| w.extend(wparam == 39))
+                            {
+                                InvalidateRect(hwnd, std::ptr::null(), 0);
+                                return 0;
+                            }
                             let step = if GetKeyState(16) < 0 { 10.0 } else { 1.0 };
                             match wparam {
                                 48 => {
@@ -2471,10 +3064,8 @@ pub(crate) mod pin_window {
                                     s.pin.drag_to(c);
                                     pos = Some((s.pin.pos, s.pin.display_size()));
                                 } else if let Some(words) = s.words.as_mut() {
-                                    words.drag(
-                                        ((c.x - s.pin.pos.x) / s.pin.scale) as i32,
-                                        ((c.y - s.pin.pos.y) / s.pin.scale) as i32,
-                                    );
+                                    let (x, y) = text_point(lparam, s.pin.scale);
+                                    words.drag(x, y);
                                     InvalidateRect(hwnd, std::ptr::null(), 0);
                                 }
                             }
@@ -2490,7 +3081,10 @@ pub(crate) mod pin_window {
                     if let Ok(mut pins) = PINS.lock() {
                         if let Some((_, s)) = pins.iter_mut().find(|(h, _)| *h == hwnd as isize) {
                             if let Some(words) = s.words.as_mut() {
+                                let (x, y) = text_point(lparam, s.pin.scale);
+                                words.drag(x, y);
                                 words.up();
+                                InvalidateRect(hwnd, std::ptr::null(), 0);
                             }
                             s.pin.end_drag();
                         }
@@ -2574,23 +3168,48 @@ pub(crate) mod pin_window {
                                 TextOutW(hdc, 6, 6, progress.as_ptr(), (progress.len() - 1) as i32);
                             }
                             if let Some(words) = &s.words {
-                                use windows_sys::Win32::Graphics::Gdi::{
-                                    CreateSolidBrush, DeleteObject, FrameRect,
-                                };
-                                let brush = CreateSolidBrush(0x00ed8531);
-                                if !brush.is_null() {
-                                    let px =
-                                        |n: i32| EDGE + (n as f32 * s.pin.scale).round() as i32;
-                                    for r in words.boxes() {
-                                        let edge = windows_sys::Win32::Foundation::RECT {
-                                            left: px(r.x),
-                                            top: px(r.y),
-                                            right: px(r.right()),
-                                            bottom: px(r.bottom()),
+                                let rows = words.boxes();
+                                if !rows.is_empty() {
+                                    use windows_sys::Win32::Graphics::Gdi::*;
+                                    // Composite only on screen, leaving saved and copied pixels intact.
+                                    let src = CreateCompatibleDC(hdc);
+                                    let blue = CreateCompatibleBitmap(hdc, 1, 1);
+                                    if !src.is_null() && !blue.is_null() {
+                                        let old = SelectObject(src, blue);
+                                        SetPixel(src, 0, 0, 0x00ff801a);
+                                        let blend = BLENDFUNCTION {
+                                            BlendOp: 0,
+                                            BlendFlags: 0,
+                                            SourceConstantAlpha: 99,
+                                            AlphaFormat: 0,
                                         };
-                                        FrameRect(hdc, &edge, brush);
+                                        let px =
+                                            |v: i32| EDGE + (v as f32 * s.pin.scale).round() as i32;
+                                        for r in rows {
+                                            let x = px(r.x);
+                                            let y = px(r.y);
+                                            GdiAlphaBlend(
+                                                hdc,
+                                                x,
+                                                y,
+                                                (px(r.right()) - x).max(1),
+                                                (px(r.bottom()) - y).max(1),
+                                                src,
+                                                0,
+                                                0,
+                                                1,
+                                                1,
+                                                blend,
+                                            );
+                                        }
+                                        SelectObject(src, old);
                                     }
-                                    DeleteObject(brush);
+                                    if !blue.is_null() {
+                                        DeleteObject(blue);
+                                    }
+                                    if !src.is_null() {
+                                        DeleteDC(src);
+                                    }
                                 }
                             }
                         }
@@ -2664,6 +3283,8 @@ pub(crate) mod pin_window {
             init_halo(hwnd);
             if super::TRANSLATE_AFTER_PIN.swap(false, std::sync::atomic::Ordering::Relaxed) {
                 pin_command(hwnd, 2);
+            } else if super::PIN_READER.get().is_some() {
+                pin_command(hwnd, 7);
             }
             // Focus so Esc / Ctrl+C work without a first click.
             SetForegroundWindow(hwnd);
@@ -2696,11 +3317,31 @@ pub fn copy_to_clipboard(frame: &FrameBuffer) -> Result<(), String> {
 /// CJK-capable) via GDI: render into a 32-bit DIB section pre-filled
 /// with the frame pixels, DrawTextW with ellipsis, read pixels back.
 /// Font size binary-searches down until the text fits the rect width.
+fn resolve_face<'a>(face: &'a str, text: &str) -> &'a str {
+    if face == "Auto" {
+        if text.is_ascii() {
+            "Times New Roman"
+        } else {
+            "Microsoft YaHei"
+        }
+    } else {
+        face
+    }
+}
 pub fn draw_text_system_font(
     frame: &mut FrameBuffer,
     rect: Rect,
     text: &str,
     color: crate::annotate::Color,
+) -> Result<(), String> {
+    draw_face(frame, rect, text, color, "Microsoft YaHei UI")
+}
+fn draw_face(
+    frame: &mut FrameBuffer,
+    rect: Rect,
+    text: &str,
+    color: crate::annotate::Color,
+    face: &str,
 ) -> Result<(), String> {
     use windows_sys::Win32::Foundation::{RECT, SIZE};
     use windows_sys::Win32::Graphics::Gdi::{
@@ -2750,7 +3391,7 @@ pub fn draw_text_system_font(
             (color.r as u32) | ((color.g as u32) << 8) | ((color.b as u32) << 16),
         );
         let wide_text = wide(text);
-        let face = wide("Microsoft YaHei UI");
+        let face = wide(face);
         // Largest size <= rect height whose extent fits rect width.
         let mut chosen = 1i32;
         let mut lo = 1i32;
@@ -2846,4 +3487,36 @@ pub fn draw_text_system_font(
         DeleteDC(dc);
     }
     Ok(())
+}
+
+#[test]
+fn cleanup_respects_retention_and_other_files() {
+    use std::{
+        fs::File,
+        time::{Duration, SystemTime},
+    };
+    let root = std::env::temp_dir().join(format!("fusiondesk-library-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let dir = category_dir(&root, "Pasted").unwrap();
+    let old = dir.join("FD-01234567890123456789.bmp");
+    let recent = dir.join("FD-01234567890123456780.bmp");
+    let other = dir.join("holiday.bmp");
+    for path in [&old, &other] {
+        File::create_new(path)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(172800))
+            .unwrap();
+    }
+    File::create_new(&recent).unwrap();
+    cleanup_library(&root, 0);
+    assert!(old.exists());
+    cleanup_library(&root, 1);
+    assert!(!old.exists() && recent.exists() && other.exists());
+    std::fs::remove_file(other).unwrap();
+    std::fs::remove_file(recent).unwrap();
+    for c in ["Pasted", "Pinned", "Copied", "Saved"] {
+        std::fs::remove_dir(category_dir(&root, c).unwrap()).unwrap();
+    }
+    std::fs::remove_dir(root.join("FusionDesk Library")).unwrap();
+    std::fs::remove_dir(root).unwrap();
 }

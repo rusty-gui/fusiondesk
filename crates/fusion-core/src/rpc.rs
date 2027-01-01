@@ -1,4 +1,4 @@
-//! Local HTTP RPC on 127.0.0.1:60828 — local-RPC-compatible routes plus
+//! Local HTTP RPC on 127.0.0.1:60828 — Compatible routes plus
 //! FusionDesk extensions, so Wayland hotkey daemons, Alfred/Raycast,
 //! PopClip and SnipDo can drive FusionDesk without linking against it.
 //!
@@ -26,22 +26,22 @@ pub const ROUTES: &[(&str, &str, &str)] = &[
     (
         "GET",
         "/selection_translate",
-        "local RPC: translate current selection",
+        "Compat: translate current selection",
     ),
     (
         "GET",
         "/input_translate",
-        "local RPC: open input-translate window",
+        "Compat: open input-translate window",
     ),
     (
         "GET",
         "/ocr_recognize",
-        "local RPC: screenshot OCR (?screenshot=false for clipboard)",
+        "Compat: screenshot OCR (?screenshot=false for clipboard)",
     ),
     (
         "GET",
         "/ocr_translate",
-        "local RPC: screenshot OCR + translate",
+        "Compat: screenshot OCR + translate",
     ),
     ("POST", "/translate", "Translate posted text"),
     ("GET", "/capture", "FusionDesk: start region capture"),

@@ -62,6 +62,7 @@ pub enum AnnotationItem {
     /// `size` is the approximate glyph height in pixels (the 5x7 font
     /// is scaled by `max(1, size / 7)`).
     Text {
+        face: String,
         pos: Point,
         text: String,
         color: Color,
@@ -178,6 +179,7 @@ impl AnnotationItem {
                 draw_pen(fb, points, *color, (*width).max(1));
             }
             AnnotationItem::Text {
+                face: _,
                 pos,
                 text,
                 color,
@@ -895,6 +897,7 @@ mod tests {
     fn text_ascii_glyph_pixels() {
         let mut fb = canvas(30, 10);
         AnnotationItem::Text {
+            face: "Auto".into(),
             pos: Point::new(0, 0),
             text: "A".into(),
             color: Color::BLACK,
@@ -911,6 +914,7 @@ mod tests {
         // Space paints nothing; second char advances 6px at scale 1.
         let mut fb = canvas(30, 10);
         AnnotationItem::Text {
+            face: "Auto".into(),
             pos: Point::new(0, 0),
             text: " A".into(),
             color: Color::BLACK,
@@ -925,6 +929,7 @@ mod tests {
     fn text_scales_and_cjk_draws_box_placeholder() {
         let mut fb = canvas(40, 40);
         AnnotationItem::Text {
+            face: "Auto".into(),
             pos: Point::new(0, 0),
             text: "中".into(), // not in the 5x7 font: hollow box
             color: Color::RED,
@@ -1016,6 +1021,7 @@ mod tests {
             width: 3,
         });
         doc.add(AnnotationItem::Text {
+            face: "Auto".into(),
             pos: Point::new(8, 8),
             text: "HELLO".into(),
             color: Color::BLACK,

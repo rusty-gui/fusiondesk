@@ -244,7 +244,7 @@ pub fn translate_page(state: &TranslatePageState) -> String {
 {ack_js}
 var capabilities = {{}};
 var state = {state_json};
-var selectedService = "";
+var selectedService = capabilities.provider||"";
 function el(tag, cls, text) {{
   var e = document.createElement(tag);
   if (cls) e.className = cls;
@@ -293,7 +293,15 @@ showSource.onclick=function(){{capabilities.hidden=!source.hidden;applySource();
 applySource();root.appendChild(source);
 var submit = el('button', null, '翻译');
 var service=el('select');
-service.appendChild(new Option('在线服务',''));
+service.setAttribute('aria-label','翻译引擎');
+service.appendChild(new Option('离线翻译 · 中英全文','offline@local'));
+service.appendChild(new Option('默认在线组合',''));
+service.appendChild(new Option('百度词典 · 中英短语','baidu@default'));
+service.appendChild(new Option('腾讯交互翻译','transmart@default'));
+service.appendChild(new Option(capabilities.youdaoCloud?'有道智云':'有道词典 · 中英短语','youdao@default'));
+service.appendChild(new Option('MyMemory','mymemory@default'));
+service.appendChild(new Option('Google','google@default'));
+service.value=selectedService;
 if (capabilities.local) {{
   service.appendChild(new Option('本机插件','potext@local'));
   service.value=selectedService;
@@ -301,9 +309,9 @@ if (capabilities.local) {{
 var statusNode = el('div', 'langs', state.from + ' → ' + state.to + ' · 发送至已配置的在线翻译服务');
 function updateService() {{
  selectedService=service.value;
- statusNode.textContent=(targetMode==='pair'?(state.to==='en'?'中文':'English'):state.from)+' → '+state.to+(selectedService?' · 仅使用本机插件':' · 发送至已配置的在线翻译服务');
+ statusNode.textContent=(targetMode==='pair'?(state.to==='en'?'中文':'English'):state.from)+' → '+state.to+(selectedService==='potext@local'?' · 仅使用本机插件':selectedService?' · '+service.selectedOptions[0].text:' · 发送至已配置的在线翻译服务');
 }}
-service.onchange=updateService;
+service.onchange=function(){{updateService();if(selectedService!=='potext@local')window.ipc?.postMessage(JSON.stringify({{cmd:'set_online',instance:selectedService}}));}};
 updateService();
 submit.onclick = function() {{
   resolveTarget();var text = source.value.trim();
@@ -385,9 +393,9 @@ copyOriginal.onclick=function() {{
 }};
 var opts=el('div','floatoptions');
 opts.appendChild(copyOriginal);
-if(capabilities.local)opts.appendChild(service);
+opts.appendChild(service);
 var auto=el('input');auto.type='checkbox';auto.checked=capabilities.auto_send===true;
-var label=el('label');label.append(auto,'划词 / 截图自动在线翻译');opts.appendChild(label);
+var label=el('label');label.append(auto,'划词 / 截图自动翻译');opts.appendChild(label);
 auto.onchange=function(){{
  var b=auto.checked;
 
@@ -398,7 +406,7 @@ root.appendChild(statusNode);
 (state.cards || []).forEach(function(card) {{
   var c = el('div', 'card');
   var head = el('div', 'head');
-  head.appendChild(el('span', 'svc', card.instance));
+  head.appendChild(el('span', 'svc', card.instance==='offline@local'?'离线翻译 · OPUS-MT':card.instance));
   head.appendChild(el('span', 'ms', card.loading ? '…' : card.elapsed_ms + ' ms'));
   c.appendChild(head);
   if (card.loading) {{
@@ -606,6 +614,12 @@ function field(key,title,type,def,items){{
  row.appendChild(input);form.appendChild(row);return input
 }}
 var folder=field('folder','保存目录','text','');folder.placeholder='默认 · 图片 / FusionDesk';folder.parentElement.classList.add('folder');
+var library=field('library','截图库目录','text','');library.placeholder='留空关闭 · 选择已有目录后自动分类';library.parentElement.classList.add('folder');
+var days=field('days','自动清理（天） · 0 永久保留','number','0');days.min=0;days.max=36500;
+var emphasis=field('emphasis','选区外观','select','标准变暗',['标准变暗','轻度变暗','深度变暗','仅边框']);
+var ratio=field('ratio','锁定宽高比 · Shift 临时切换','checkbox');ratio.checked=options.ratio===true;
+var annotationFont=field('annotationFont','标注字体 · Auto 中英自动','select','Auto',['Auto','Microsoft YaHei','Times New Roman','Segoe UI','SimSun','Consolas']);
+var annotationSize=field('annotationSize','标注字号 (px)','select','36',['16','20','24','28','32','36','42','48','64']);
 var font=field('font','提示字体','select','Microsoft YaHei UI',['Microsoft YaHei UI','Segoe UI','Microsoft YaHei','DengXian','SimSun','KaiTi','Consolas']);
 var size=field('size','提示字号','select','18',['15','16','18','20','22','24','28']);
 var mag=field('mag','放大镜与颜色','checkbox'),hints=field('hints','左下角快捷提示','checkbox');
@@ -614,7 +628,7 @@ var sample=node('div','shadowSample','Ctrl + Alt + A   ·   截图');sample.tabI
 function preview(){{sample.style.fontFamily=font.value;sample.style.fontSize=size.value+'px';sample.style.boxShadow=shadows.checked?'0 4px 14px '+(sample.matches(':hover,:focus')?active.value:idle.value)+'88':'none'}}
 [font,size,shadows,active,idle].forEach(function(n){{n.oninput=preview}});sample.onmouseenter=sample.onmouseleave=sample.onfocus=sample.onblur=preview;
 var save=node('button','primary','保存截图设置');save.onclick=function(){{
- var v={{folder:folder.value.trim(),font:font.value,size:size.value,mag:mag.checked,hints:hints.checked,shadows:shadows.checked,active:active.value,idle:idle.value}};
+ var v={{emphasis:emphasis.value,ratio:ratio.checked,annotationFont:annotationFont.value,annotationSize:annotationSize.value,library:library.value.trim(),days:Number(days.value),folder:folder.value.trim(),font:font.value,size:size.value,mag:mag.checked,hints:hints.checked,shadows:shadows.checked,active:active.value,idle:idle.value}};
  save.disabled=true;postAck({{cmd:'capture_options',options:v}},function(ok,err){{save.disabled=false;notify(ok?'截图设置已保存':err||'保存失败',!ok)}});
 }};
 capture.append(form,sample,save);preview();

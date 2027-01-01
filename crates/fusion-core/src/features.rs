@@ -85,7 +85,7 @@ pub const CATALOGUE: &[FeatureSpec] = &[
         feature::PIN_OCR_SELECT.0,
         WorkerKind::Ocr,
         &[feature::PIN_STATIC.0, feature::OCR_LOCAL.0],
-        false,
+        true,
         None,
         90,
     ),
@@ -618,6 +618,7 @@ mod tests {
     #[test]
     fn enable_pulls_in_dependencies() {
         let mut m = manager();
+        m.disable(feature::PIN_OCR_SELECT.0).unwrap();
         assert_eq!(
             m.state(feature::PIN_OCR_SELECT.0),
             Some(FeatureState::Disabled)

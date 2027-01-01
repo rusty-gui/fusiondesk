@@ -80,7 +80,10 @@ pub fn run() -> Result<(), String> {
                 let to = req.get("to").and_then(|t| t.as_str()).unwrap_or("zh-CN");
                 let selected;
                 let providers = if let Some(id) = req.get("instance").and_then(|v| v.as_str()) {
-                    selected = registry.only(id).unwrap_or_default();
+                    selected = registry
+                        .only(id)
+                        .or_else(|| services::explicit_service(id))
+                        .unwrap_or_default();
                     &selected
                 } else {
                     &registry

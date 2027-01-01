@@ -5,7 +5,7 @@
 //! [`ClipboardBackend`] trait so it is fully unit-testable; the Windows
 //! implementation is in `windows_selection.rs`.
 //!
-//! Safety rules (safety rules):
+//! Safety rules (reimplemented):
 //! - back up ALL clipboard formats before touching anything, restore after;
 //! - wait for hotkey modifiers to be released first, otherwise the
 //!   simulated Ctrl+C merges with the still-held Alt/Shift and misfires;

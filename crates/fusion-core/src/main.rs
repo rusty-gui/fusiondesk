@@ -87,11 +87,13 @@ fn capture_options() -> serde_json::Value {
 }
 #[cfg(feature = "webview")]
 fn store_options(v: &serde_json::Value) -> Result<(), String> {
-    let folder = v["folder"].as_str().unwrap_or("").trim();
-    if !folder.is_empty() {
-        let path = std::path::Path::new(folder);
-        if !path.is_absolute() || !path.is_dir() {
-            return Err("请选择已存在的绝对目录".into());
+    for key in ["folder", "library"] {
+        let folder = v[key].as_str().unwrap_or("").trim();
+        if !folder.is_empty() {
+            let path = std::path::Path::new(folder);
+            if !path.is_absolute() || !path.is_dir() {
+                return Err("请选择已存在的绝对目录".into());
+            }
         }
     }
     for k in ["active", "idle"] {
@@ -100,6 +102,9 @@ fn store_options(v: &serde_json::Value) -> Result<(), String> {
             return Err("颜色无效".into());
         }
     }
+    if capture_options()["folder"]!=v["folder"]{
+        let _=std::fs::remove_file(config_path().with_file_name("last-save-dir.txt"));
+    }
     let path = config_path().with_file_name("capture-options.json");
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, v.to_string())
@@ -107,6 +112,13 @@ fn store_options(v: &serde_json::Value) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+fn translation_provider()->Option<String>{
+    match std::fs::read_to_string(config_path().with_file_name("online-provider")){
+        Ok(id) if id.is_empty()=>None,
+        Ok(id) if matches!(id.as_str(),"baidu@default"|"youdao@default"|"transmart@default"|"mymemory@default"|"google@default")=>Some(id),
+        _=>Some("offline@local".into())
+    }
+}
 fn target_mode() -> String {
     let saved = std::fs::read_to_string(config_path().with_file_name("target-mode"))
         .unwrap_or_else(|_| {
@@ -313,6 +325,8 @@ fn read_page() -> Option<(String, fusion_ui::UiMode)> {
         let mut m =
             FeatureManager::from_config(&FeaturesFile::load(&config_path()).unwrap_or_default());
         let capabilities = serde_json::json!({
+            "provider":translation_provider(),
+            "youdaoCloud":std::env::var_os("FUSIONDESK_YOUDAO_APP_KEY").is_some()&&std::env::var_os("FUSIONDESK_YOUDAO_SECRET").is_some(),
             "mode":target_mode(), "quick":payload["quick"]==true,
             "auto_send":!config_path().with_file_name("manual-translate").is_file(),
             "hidden":config_path().with_file_name("hide-source").is_file(),
@@ -396,6 +410,13 @@ fn handle_ui_ipc(msg: &str) -> Option<(String, Option<fusion_ui::UiMode>)> {
                 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
         }) {
             let _ = std::fs::write(config_path().with_file_name("target-mode"), mode);
+        }
+        return None;
+    }
+    if v["cmd"]=="set_online" {
+        let id=v["instance"].as_str().unwrap_or("");
+        if matches!(id,""|"offline@local"|"baidu@default"|"youdao@default"|"transmart@default"|"mymemory@default"|"google@default"){
+            let _=std::fs::write(config_path().with_file_name("online-provider"),id);
         }
         return None;
     }
@@ -707,7 +728,7 @@ fn bindings(m: &FeatureManager, cfg: &FeaturesFile) -> Vec<(String, String)> {
 }
 
 fn rpc_token() -> String {
-    // Per-install token beside the config; external callers (local RPC,
+    // Per-install token beside the config; external callers (Compat,
     // SnipDo) read it from there and send X-FusionDesk-Token.
     let dir = config_path()
         .parent()
@@ -770,6 +791,17 @@ fn persist_features(
 }
 
 fn run_core() {
+    #[cfg(windows)]
+    std::thread::spawn(|| loop {
+        let p = capture_options();
+        if let Some(root) = p["library"].as_str() {
+            fusion_capture::windows::cleanup_library(
+                std::path::Path::new(root),
+                p["days"].as_u64().unwrap_or(0),
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_secs(3600));
+    });
     let listener = std::net::TcpListener::bind(rpc::address()).unwrap_or_else(|e| {
         if e.kind() == std::io::ErrorKind::AddrInUse
             && std::env::args().any(|a| a == "--settings")
@@ -1113,14 +1145,14 @@ fn run_core() {
                 let mut cards=json!([]);
                 if translate&&rpc::query_param(&req.query,"popup").as_deref()==Some("1"){popup.show(json!({"page":"translate","quick":true,"state":{"original":result["text"],"from":"auto","to":preferred_target(),"cards":[]}}),Some(guard))?; return Ok(result);}
                 if translate {
-                    if !windows_actions::message("Send recognized text to configured online translation providers? The image stays local.",true){
+                    if translation_provider().as_deref()!=Some("offline@local") && !windows_actions::message("Send recognized text to configured online translation providers? The image stays local.",true){
                         return Err("Selection cancelled".into());
                     }
                     {
                         let mut m=mgr.lock().unwrap();
                         for id in ["translate.screenshot","translate.selection","ocr.local"] {m.ensure_ready(id).map_err(|e|e.to_string())?;}
                     }
-                    let reply=plugin_rpc.request(&json!({"cmd":"translate","text":result["text"],"from":from,"to":to}))?;
+                    let reply=plugin_rpc.request(&json!({"cmd":"translate","instance":translation_provider(),"text":result["text"],"from":from,"to":to}))?;
                     cards=reply["outcomes"].clone();
                     result["outcomes"]=cards.clone();
                 }
@@ -1180,7 +1212,7 @@ fn run_core() {
                 if local && mgr.lock().unwrap().ensure_ready("plugin.potext").is_err(){return (403,serde_json::json!({"error":"Plugin disabled"}).to_string());}
                 let payload = serde_json::json!({
                     "cmd": if local {"local_plugin"}else{"translate"},
-                    "instance": body.get("instance"),
+                    "instance": body["instance"].as_str().map(str::to_owned).or_else(translation_provider),
                     "text": body.get("text").and_then(|t| t.as_str()).unwrap_or(""),
                     "from": body.get("from").and_then(|t| t.as_str()).unwrap_or("auto"),
                     "to": body.get("to").and_then(|t| t.as_str()).unwrap_or("zh-CN"),
@@ -1204,13 +1236,13 @@ fn run_core() {
                     }
                 }
                 #[cfg(windows)]
-                if !windows_actions::message("Send selected text to configured online translation providers?",true){
+                if translation_provider().as_deref()!=Some("offline@local") && !windows_actions::message("Send selected text to configured online translation providers?",true){
                     return (409,serde_json::json!({"error":"Selection cancelled"}).to_string());
                 }
                 if mgr.lock().unwrap().ensure_ready("translate.selection").is_err(){return (403,"{}".into());}
                 let payload = serde_json::json!({
                     "cmd": "translate",
-                    "text":original,
+                    "instance":translation_provider(),"text":original,
                     "from": rpc::query_param(&req.query, "from").unwrap_or_else(|| "auto".into()),
                     "to": rpc::query_param(&req.query, "to").unwrap_or_else(|| "zh-CN".into()),
                 });

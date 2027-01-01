@@ -1,6 +1,6 @@
 //! Built-in translation services + parallel dispatch.
 //!
-//! Services are addressed as `name@uuid` instances (instance-style), so the
+//! Services are addressed as `name@uuid` instances , so the
 //! same provider can be configured twice with different keys/models and
 //! run concurrently. API keys are read from environment variables by the
 //! caller and held only in memory — never written to disk or the repo.
@@ -304,6 +304,280 @@ impl TranslateService for GoogleFree {
     }
 }
 
+// Opt-in services. Never add them to the default broadcast set.
+pub fn explicit_service(id: &str) -> Option<ServiceRegistry> {
+    if id == "offline@local" {
+        let mut registry = ServiceRegistry::new();
+        registry.register("local", Arc::new(Offline));
+        return Some(registry);
+    }
+    let provider = match id {
+        "baidu@default" => ChinaService::Baidu,
+        "transmart@default" => ChinaService::Tencent,
+        "youdao@default" => ChinaService::Youdao,
+        _ => return None,
+    };
+    let mut registry = ServiceRegistry::new();
+    registry.register("default", Arc::new(provider));
+    Some(registry)
+}
+struct Offline;
+impl TranslateService for Offline {
+    fn name(&self) -> &str {
+        "offline"
+    }
+    fn translate(&self, req: &TranslateRequest, cancel: &CancelToken) -> Result<String, String> {
+        use std::io::{Read, Write};
+        use std::process::{Command, Stdio};
+        if !matches!(req.to.as_str(), "zh-CN" | "zh" | "en") {
+            return Err("离线翻译支持英语与简体中文，请切换目标语言或服务".into());
+        }
+        let exe = std::env::current_exe()
+            .map_err(|e| e.to_string())?
+            .with_file_name("offline")
+            .join("python.exe");
+        if !exe.is_file() {
+            return Err("缺少 offline 模型目录，请完整解压安装包。文本未发送到网络。".into());
+        }
+        let mut cmd = Command::new(&exe);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000);
+        }
+        let mut child = cmd
+            .current_dir(exe.parent().unwrap())
+            .args(["-I", "-B", "-X", "utf8", "-c", include_str!("offline.py")])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| format!("无法启动离线翻译：{e}"))?;
+        let input = serde_json::to_vec(req).unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&input);
+        });
+        let mut stdout = child.stdout.take().unwrap();
+        let response = std::thread::spawn(move || {
+            let mut output = String::new();
+            stdout.read_to_string(&mut output).map(|_| output)
+        });
+        let start = Instant::now();
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) if status.success() => break,
+                Ok(Some(_)) => return Err("离线模型无法翻译，请检查模型文件或缩短文本".into()),
+                Ok(None) if !cancel.is_cancelled() && start.elapsed() < Duration::from_secs(19) => {
+                    std::thread::sleep(Duration::from_millis(25))
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("离线翻译超时或已取消，请分段翻译".into());
+                }
+            }
+        }
+        response
+            .join()
+            .ok()
+            .and_then(Result::ok)
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| "离线翻译结果为空".into())
+    }
+}
+#[test]
+fn offline_is_isolated() {
+    let r = explicit_service("offline@local").unwrap();
+    assert_eq!(r.instance_ids(), &["offline@local"]);
+    assert!(Offline
+        .translate(
+            &TranslateRequest::new("example", "auto", "fr"),
+            &CancelToken::new()
+        )
+        .is_err());
+}
+enum ChinaService {
+    Baidu,
+    Tencent,
+    Youdao,
+}
+fn response_json(resp: ureq::Response) -> Result<serde_json::Value, String> {
+    serde_json::from_str(&read_capped(resp, 2 << 20)?).map_err(|_| "服务未返回有效译文".into())
+}
+fn dictionary(v: &serde_json::Value, to: &str) -> Result<String, String> {
+    let key = match to {
+        "en" => "ce",
+        "zh-CN" | "zh" => "ec",
+        _ => return Err("免费词典仅支持中英互译".into()),
+    };
+    let mut entries = Vec::new();
+    for item in v[key]["word"][0]["trs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .take(5)
+    {
+        let text = item["tr"][0]["l"]["i"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|part| part.as_str().or_else(|| part["#text"].as_str()))
+            .collect::<String>();
+        if !text.trim().is_empty() {
+            entries.push(text)
+        }
+    }
+    if entries.is_empty() {
+        return Err("未找到词条，请选择全文翻译引擎".into());
+    }
+    Ok(entries.join("；"))
+}
+fn tencent_result(v: &serde_json::Value) -> Result<String, String> {
+    let result = v["auto_translation"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if result.trim().is_empty() {
+        Err("腾讯交互翻译暂不可用".into())
+    } else {
+        Ok(result)
+    }
+}
+impl TranslateService for ChinaService {
+    fn name(&self) -> &str {
+        match self {
+            Self::Baidu => "baidu",
+            Self::Tencent => "transmart",
+            Self::Youdao => "youdao",
+        }
+    }
+    fn translate(&self, req: &TranslateRequest, cancel: &CancelToken) -> Result<String, String> {
+        if cancel.is_cancelled() {
+            return Err("cancelled".into());
+        }
+        let http = agent(Duration::from_secs(9));
+        let network = |_: ureq::Error| format!("{} 暂不可用，请切换服务", self.name());
+        match self {
+            Self::Baidu => {
+                let q = req.text.trim();
+                let has_han = q.chars().any(|c| matches!(c, '\u{3400}'..='\u{9fff}'));
+                if q.contains('\n')
+                    || q.chars().count() > 60
+                    || !(has_han && req.to == "en" || !has_han && req.to == "zh-CN")
+                {
+                    return Err("百度词典仅支持中英短语互译".into());
+                }
+                let response = http
+                    .post("https://fanyi.baidu.com/sug")
+                    .send_form(&[("kw", q)])
+                    .map_err(network)?;
+                let data = response_json(response)?;
+                data["data"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|row| row["k"].as_str().is_some_and(|k| k.eq_ignore_ascii_case(q)))
+                    .and_then(|row| row["v"].as_str())
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_owned)
+                    .ok_or_else(|| "未找到匹配词条，请切换全文翻译引擎".into())
+            }
+            Self::Tencent => {
+                let code = |s: &str| {
+                    if s == "zh-CN" {
+                        "zh".to_string()
+                    } else {
+                        s.to_owned()
+                    }
+                };
+                let body = serde_json::json!({"header":{"fn":"auto_translation"},"type":"plain","source":{"lang":code(&req.from),"text_list":req.text.split('\n').collect::<Vec<_>>()},"target":{"lang":code(&req.to)}});
+                let response = http
+                    .post("https://transmart.qq.com/api/imt")
+                    .send_json(body)
+                    .map_err(network)?;
+                tencent_result(&response_json(response)?)
+            }
+            Self::Youdao => {
+                if let (Ok(app), Ok(secret)) = (
+                    std::env::var("FUSIONDESK_YOUDAO_APP_KEY"),
+                    std::env::var("FUSIONDESK_YOUDAO_SECRET"),
+                ) {
+                    use sha2::{Digest, Sha256};
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default();
+                    let ts = now.as_secs().to_string();
+                    let salt = now.as_nanos().to_string();
+                    let q = &req.text;
+                    let chars: Vec<_> = q.chars().collect();
+                    let n = chars.len();
+                    let input = if n > 20 {
+                        format!(
+                            "{}{}{}",
+                            chars[..10].iter().collect::<String>(),
+                            n,
+                            chars[n - 10..].iter().collect::<String>()
+                        )
+                    } else {
+                        q.clone()
+                    };
+                    let sign = format!(
+                        "{:x}",
+                        Sha256::digest(format!("{app}{input}{salt}{ts}{secret}"))
+                    );
+                    let code = |s: &str| match s {
+                        "zh-CN" => "zh-CHS".into(),
+                        "zh-TW" => "zh-CHT".into(),
+                        _ => s.to_string(),
+                    };
+                    let response = http
+                        .post("https://openapi.youdao.com/api")
+                        .send_form(&[
+                            ("q", q.as_str()),
+                            ("appKey", &app),
+                            ("from", &code(&req.from)),
+                            ("to", &code(&req.to)),
+                            ("curtime", &ts),
+                            ("salt", &salt),
+                            ("signType", "v3"),
+                            ("sign", &sign),
+                        ])
+                        .map_err(network)?;
+                    let v = response_json(response)?;
+                    return v["translation"][0]
+                        .as_str()
+                        .filter(|t| !t.is_empty())
+                        .map(str::to_string)
+                        .ok_or_else(|| format!("有道智云错误 {}", v["errorCode"]));
+                }
+                if req.text.chars().count() > 60 || req.text.contains('\n') {
+                    return Err("有道词典仅支持短语，长文本请选择其他服务".into());
+                }
+                let resp = http
+                    .get("https://dict.youdao.com/jsonapi")
+                    .query("q", req.text.trim())
+                    .call()
+                    .map_err(network)?;
+                dictionary(&response_json(resp)?, &req.to)
+            }
+        }
+    }
+}
+#[test]
+fn mainland_services_are_opt_in() {
+    assert!(explicit_service("baidu@default").is_some());
+    assert!(default_registry().only("youdao@default").is_none());
+    assert_eq!(
+        tencent_result(&serde_json::json!({"auto_translation":["你好","世界"]})).unwrap(),
+        "你好\n世界"
+    );
+    assert_eq!(dictionary(&serde_json::json!({"ce":{"word":[{"trs":[{"tr":[{"l":{"i":["",{"#text":"hello"}]}}]}]}]}}),"en").unwrap(),"hello");
+    assert!(dictionary(&serde_json::json!({}), "zh-CN").is_err());
+}
 // ---------- MyMemory ----------
 
 pub struct MyMemory {
